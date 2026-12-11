@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import "./App.css";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import Chatbot from "./components/Chatbot";
@@ -11,6 +11,21 @@ function App() {
   const { settings } = useSettings();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [terminalSessionId, setTerminalSessionId] = useState<string | null>(null);
+  const [queuedPrompt, setQueuedPrompt] = useState<{ prompt: string; autoSend?: boolean } | null>(null);
+
+  const handleQueuedPromptConsumed = useCallback(() => setQueuedPrompt(null), []);
+
+  useEffect(() => {
+    const handleAskWhileHidden = (event: Event) => {
+      if (settings.showChat) return;
+      const custom = event as CustomEvent<{ prompt: string; autoSend?: boolean }>;
+      if (custom.detail?.prompt?.trim()) {
+        setQueuedPrompt(custom.detail);
+      }
+    };
+    window.addEventListener("termalime:ask-assistant", handleAskWhileHidden);
+    return () => window.removeEventListener("termalime:ask-assistant", handleAskWhileHidden);
+  }, [settings.showChat]);
   useEffect(() => {
     document.title = "Termalime v0.7.0 — Protocol";
     const splash = document.getElementById("splash");
@@ -20,6 +35,17 @@ function App() {
     const timeout = window.setTimeout(() => splash.remove(), 600);
 
     return () => window.clearTimeout(timeout);
+  }, []);
+
+  useEffect(() => {
+    const handleGlobalShortcuts = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === ",") {
+        event.preventDefault();
+        setSettingsOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcuts);
+    return () => window.removeEventListener("keydown", handleGlobalShortcuts);
   }, []);
 
   const direction: "horizontal" = "horizontal";
@@ -45,7 +71,11 @@ function App() {
             <>
               <PanelResizeHandle className={handleClass} />
               <Panel minSize={chatMin} defaultSize={chatDefault} order={2}>
-                <Chatbot sessionId={terminalSessionId ?? undefined} />
+                <Chatbot
+                  sessionId={terminalSessionId ?? undefined}
+                  queuedPrompt={queuedPrompt}
+                  onQueuedPromptConsumed={handleQueuedPromptConsumed}
+                />
               </Panel>
             </>
           )}

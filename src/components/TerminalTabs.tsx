@@ -30,7 +30,6 @@ const TerminalTabs = ({ onActiveSessionChange }: TerminalTabsProps) => {
     activeIdRef.current = tabId;
     setActiveId(tabId);
     onActiveSessionChange?.(sessionsRef.current.get(tabId) ?? null);
-    window.dispatchEvent(new CustomEvent("termalime:refresh-context"));
   };
 
   const handleSessionChange = (tabId: number, sessionId: string | null) => {
@@ -59,9 +58,11 @@ const TerminalTabs = ({ onActiveSessionChange }: TerminalTabsProps) => {
     }
 
     const id = nextTabIdRef.current++;
-    const next = [...tabs, { id, label: `Term ${id}`, initialCwd: currentCwd }];
-    tabsRef.current = next;
-    setTabs(next);
+    setTabs((prev) => {
+      const next = [...prev, { id, label: `Term ${id}`, initialCwd: currentCwd }];
+      tabsRef.current = next;
+      return next;
+    });
     activate(id);
   };
 
@@ -96,11 +97,18 @@ const TerminalTabs = ({ onActiveSessionChange }: TerminalTabsProps) => {
           <div
             key={tab.id}
             role="tab"
+            tabIndex={tab.id === activeId ? 0 : -1}
             aria-selected={tab.id === activeId}
             className={
               tab.id === activeId ? "terminal-tab terminal-tab--active" : "terminal-tab"
             }
             onClick={() => activate(tab.id)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                activate(tab.id);
+              }
+            }}
             onDoubleClick={(e) => {
               e.stopPropagation();
               setEditingTabId(tab.id);
@@ -110,6 +118,7 @@ const TerminalTabs = ({ onActiveSessionChange }: TerminalTabsProps) => {
             {editingTabId === tab.id ? (
               <input
                 type="text"
+                aria-label="Rename terminal tab"
                 className="terminal-tab__rename-input"
                 value={editingLabel}
                 autoFocus
@@ -133,10 +142,18 @@ const TerminalTabs = ({ onActiveSessionChange }: TerminalTabsProps) => {
               <span
                 className="terminal-tab__close"
                 role="button"
+                tabIndex={0}
                 aria-label={`Close ${tab.label}`}
                 onClick={(event) => {
                   event.stopPropagation();
                   closeTab(tab.id);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    closeTab(tab.id);
+                  }
                 }}
               >
                 <X size={12} />

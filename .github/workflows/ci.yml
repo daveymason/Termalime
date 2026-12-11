@@ -1,13 +1,114 @@
-name: CI — build tauri app
+name: CI — build & test tauri app
 
 on:
+  pull_request:
+    branches: [ main ]
   push:
     branches: [ main ]
     tags:
       - 'v*'
 
 jobs:
+  test:
+    name: Typecheck & Unit Tests
+    permissions:
+      contents: read
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install NPM dependencies
+        run: npm ci
+
+      - name: Frontend typecheck and build
+        run: |
+          npx tsc --noEmit
+          npx tsc -p tsconfig.node.json --noEmit
+          npm run build
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
   build-tauri:
+    needs: test
+    if: "!startsWith(github.ref, 'refs/tags/v')"
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, ubuntu-22.04, windows-latest]
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system packages (ubuntu only)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl wget pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libfuse2
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install NPM dependencies
+        run: npm ci
+
+      - name: Build Tauri bundle
+        run: npm run tauri build
+
+      - name: Upload packaging artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-bundles-${{ matrix.platform }}
+          path: src-tauri/target/release/bundle
+
+  release-tauri:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     strategy:
@@ -52,7 +153,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          UPDATE_INFORMATION: 'gh-releases-zsync|daveymason|Termalime|latest|Termalime_*_amd64.AppImage.zsync'
+          LDAI_UPDATE_INFORMATION: ${{ matrix.platform == 'ubuntu-22.04' && 'gh-releases-zsync|daveymason|Termalime|latest|Termalime_*_amd64.AppImage.zsync' || '' }}
         with:
           tagName: v__VERSION__
           releaseName: 'Termalime v__VERSION__'
@@ -67,14 +168,17 @@ jobs:
           path: src-tauri/target/release/bundle
 
   build-snap:
+    needs: test
     name: Build Snap (Ubuntu App Center)
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Build Snap Package
-        uses: snapcore/action-build@v3
+        uses: snapcore/action-build@v1
         id: snapcraft
 
       - name: Upload Snap Artifact
@@ -82,4 +186,3 @@ jobs:
         with:
           name: termalime-snap
           path: ${{ steps.snapcraft.outputs.snap }}
-

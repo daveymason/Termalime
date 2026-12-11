@@ -18,14 +18,20 @@ const createId = () => crypto.randomUUID?.() ?? Math.random().toString(36).slice
 const loadCommands = (): SavedCommand[] => {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
-    return stored ? JSON.parse(stored) : [];
+    if (!stored) return [];
+    const parsed: unknown = JSON.parse(stored);
+    return Array.isArray(parsed) ? (parsed as SavedCommand[]) : [];
   } catch {
     return [];
   }
 };
 
 const saveCommands = (commands: SavedCommand[]) => {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(commands));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(commands));
+  } catch (err) {
+    console.warn("Failed to persist saved commands", err);
+  }
 };
 
 interface CommandsPanelProps {
@@ -39,14 +45,28 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState({ name: "", command: "", description: "" });
   const [showForm, setShowForm] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       const loaded = loadCommands();
       setCommands(loaded);
       setShowForm(loaded.length === 0);
+      setConfirmDeleteId(null);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   const handleSave = useCallback(() => {
     if (!editForm.name.trim() || !editForm.command.trim()) return;
@@ -86,14 +106,17 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
   };
 
   const handleDelete = (id: string) => {
-    setCommands((prev) => {
-      const updated = prev.filter((cmd) => cmd.id !== id);
-      saveCommands(updated);
-      if (updated.length === 0) {
-        setShowForm(true);
-      }
-      return updated;
-    });
+    if (confirmDeleteId !== id) {
+      setConfirmDeleteId(id);
+      return;
+    }
+    setConfirmDeleteId(null);
+    const updated = commands.filter((cmd) => cmd.id !== id);
+    saveCommands(updated);
+    setCommands(updated);
+    if (updated.length === 0) {
+      setShowForm(true);
+    }
     if (editingId === id) {
       setEditingId(null);
       setEditForm({ name: "", command: "", description: "" });
@@ -153,6 +176,9 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
         >
           <motion.div
             className="settings-panel commands-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="commands-panel-title"
             initial={{ y: 40, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 40, opacity: 0 }}
@@ -162,9 +188,9 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
             <header className="settings-panel__header">
               <div>
                 <p className="settings-panel__eyebrow">Quick access</p>
-                <h2>Saved Commands</h2>
+                <h2 id="commands-panel-title">Saved Commands</h2>
               </div>
-              <button className="icon-btn" onClick={onClose} aria-label="Close commands">
+              <button type="button" className="icon-btn" onClick={onClose} aria-label="Close commands">
                 <X size={18} />
               </button>
             </header>
@@ -190,25 +216,37 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
                   </div>
                   <div className="command-card__actions">
                     <button
+                      type="button"
                       className="command-action command-action--run"
                       onClick={() => handleRun(cmd.command)}
                       title="Run command"
+                      aria-label={`Run ${cmd.name}`}
                     >
                       <Play size={14} />
                     </button>
                     <button
+                      type="button"
                       className="command-action"
                       onClick={() => handleEdit(cmd)}
                       title="Edit command"
+                      aria-label={`Edit ${cmd.name}`}
                     >
                       <Edit2 size={14} />
                     </button>
                     <button
-                      className="command-action command-action--danger"
+                      type="button"
+                      className={clsx(
+                        "command-action command-action--danger",
+                        confirmDeleteId === cmd.id && "command-action--confirm",
+                      )}
                       onClick={() => handleDelete(cmd.id)}
-                      title="Delete command"
+                      onBlur={() => {
+                        if (confirmDeleteId === cmd.id) setConfirmDeleteId(null);
+                      }}
+                      title={confirmDeleteId === cmd.id ? "Click again to confirm delete" : "Delete command"}
+                      aria-label={confirmDeleteId === cmd.id ? `Confirm delete ${cmd.name}` : `Delete ${cmd.name}`}
                     >
-                      <Trash2 size={14} />
+                      {confirmDeleteId === cmd.id ? <span style={{ fontSize: "0.7rem", fontWeight: 600 }}>Confirm?</span> : <Trash2 size={14} />}
                     </button>
                   </div>
                 </div>
@@ -220,6 +258,7 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
                 <div className="command-form__row">
                   <input
                     type="text"
+                    aria-label="Command name"
                     placeholder="Command name"
                     value={editForm.name}
                     onChange={(e) => setEditForm((prev) => ({ ...prev, name: e.target.value }))}
@@ -228,6 +267,7 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
                 <div className="command-form__row">
                   <input
                     type="text"
+                    aria-label="Shell command"
                     placeholder="Command (e.g., git status)"
                     value={editForm.command}
                     onChange={(e) => setEditForm((prev) => ({ ...prev, command: e.target.value }))}
@@ -236,6 +276,7 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
                 <div className="command-form__row">
                   <input
                     type="text"
+                    aria-label="Command description"
                     placeholder="Description (optional)"
                     value={editForm.description}
                     onChange={(e) => setEditForm((prev) => ({ ...prev, description: e.target.value }))}
@@ -243,6 +284,7 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
                 </div>
                 <div className="command-form__actions">
                   <button
+                    type="button"
                     className="command-form__btn command-form__btn--save"
                     onClick={handleSave}
                     disabled={!editForm.name.trim() || !editForm.command.trim()}
@@ -251,7 +293,7 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
                     <span>{editingId ? "Update" : "Save"}</span>
                   </button>
                   {(editingId || editForm.name || editForm.command) && (
-                    <button className="command-form__btn command-form__btn--cancel" onClick={handleCancel}>
+                    <button type="button" className="command-form__btn command-form__btn--cancel" onClick={handleCancel}>
                       Cancel
                     </button>
                   )}
@@ -261,12 +303,12 @@ export function CommandsPanel({ open, onClose, onRunCommand }: CommandsPanelProp
 
             <footer className="settings-panel__footer">
               <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
-                <button className="commands-footer-btn" onClick={handleAddNew}>
+                <button type="button" className="commands-footer-btn" onClick={handleAddNew}>
                   <Plus size={14} />
                   <span>Add new command</span>
                 </button>
                 {commands.length > 0 && (
-                  <button className="commands-footer-btn" onClick={handleExport} title="Export commands to .txt">
+                  <button type="button" className="commands-footer-btn" onClick={handleExport} title="Export commands to .txt">
                     <Download size={14} />
                     <span>Export (.txt)</span>
                   </button>
@@ -292,7 +334,7 @@ export default function CommandsButton({ onRunCommand }: CommandsButtonProps) {
 
   return (
     <>
-      <button className="context-btn" onClick={() => setOpen(true)} title="Saved Commands" aria-label="Saved Commands">
+      <button type="button" className="context-btn" onClick={() => setOpen(true)} title="Saved Commands" aria-label="Saved Commands">
         <TerminalSquare size={14} />
       </button>
       <CommandsPanel open={open} onClose={() => setOpen(false)} onRunCommand={onRunCommand} />

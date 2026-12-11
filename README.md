@@ -28,7 +28,7 @@ npm run tauri dev
 
 ### 🧩 Continuous integration (GitHub Actions)
 
-This repository includes a GitHub Actions workflow that builds the frontend and the Tauri app on Ubuntu.
+This repository includes a GitHub Actions workflow that runs tests and builds the frontend and Tauri bundles across Ubuntu, macOS, Windows, and Snap.
 
 What it does:
 - Installs Node.js and Rust toolchain
@@ -50,7 +50,7 @@ npm run tauri build
 
 - Splash markup lives in `index.html`, styling in `src/index.css`.
 - Runtime window icon logic sits in `src-tauri/src/lib.rs` (clones `app.default_window_icon()` so the dock shows the lime badge).
-- Regenerate icons with `npm run tauri icon ./assets/logo.png` and confirm references inside `src-tauri/tauri.conf.json`.
+- Regenerate icons with `npm run tauri icon ./app-logo.png` and confirm references inside `src-tauri/tauri.conf.json`.
 
 ## 🧪 Production build
 
@@ -66,7 +66,7 @@ This runs the Vite build (`dist/`) and feeds it to the Tauri bundler.
 
 ```bash
 sudo apt update
-sudo apt install -y libgtk-3-dev libwebkit2gtk-4.0-dev build-essential curl wget pkg-config libssl-dev
+sudo apt install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev build-essential curl wget pkg-config libssl-dev
 ```
 
 2. Build the bundles:

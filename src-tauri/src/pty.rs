@@ -55,14 +55,24 @@ impl PtyRegistry {
     where
         F: FnOnce(&mut PtySession) -> Result<R>,
     {
-        if let Ok(mut last) = self.last_active.lock() {
-            *last = Some(id.to_string());
-        }
-        let mut sessions = self.sessions.lock().expect("registry mutex poisoned");
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions
             .get_mut(id)
             .with_context(|| format!("PTY session {id} not found"))?;
         f(session)
+    }
+
+    pub fn mark_active(&self, id: &str) {
+        let exists = self
+            .sessions
+            .lock()
+            .map(|sessions| sessions.contains_key(id))
+            .unwrap_or(false);
+        if exists {
+            if let Ok(mut last) = self.last_active.lock() {
+                *last = Some(id.to_string());
+            }
+        }
     }
 
     pub fn take_reader(&self, id: &str) -> Result<Box<dyn Read + Send>> {
@@ -74,19 +84,23 @@ impl PtyRegistry {
     }
 
     pub fn get_session_cwd(&self, id: Option<&str>) -> Option<String> {
-        let sessions = self.sessions.lock().ok()?;
-        let clean_id = id.filter(|s| !s.trim().is_empty());
+        let clean_id = id.filter(|s| !s.trim().is_empty()).map(str::to_string);
+        let fallback_id = if clean_id.is_none() {
+            self.last_active.lock().ok().and_then(|g| g.clone())
+        } else {
+            None
+        };
 
-        let session = clean_id
-            .and_then(|i| sessions.get(i))
-            .or_else(|| {
-                let last = self.last_active.lock().ok()?;
-                let last_id = last.as_deref()?;
-                sessions.get(last_id)
-            })
-            .or_else(|| sessions.values().next())?;
+        let pid = {
+            let sessions = self.sessions.lock().ok()?;
+            let session = clean_id
+                .as_deref()
+                .and_then(|i| sessions.get(i))
+                .or_else(|| fallback_id.as_deref().and_then(|i| sessions.get(i)))
+                .or_else(|| sessions.values().next())?;
+            session.child.process_id()?
+        };
 
-        let pid = session.child.process_id()?;
         #[cfg(target_os = "linux")]
         {
             if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
@@ -251,6 +265,7 @@ mod tests {
         assert!(registry.take_reader("missing-id").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn registry_spawns_writes_and_closes_sessions() {
         let registry = PtyRegistry::default();
@@ -288,6 +303,7 @@ mod tests {
         assert!(registry.with_session(&id, |_| Ok(())).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_get_session_cwd() {
         let registry = PtyRegistry::default();

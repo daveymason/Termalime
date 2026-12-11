@@ -11,7 +11,7 @@ The objective of v0.7 is to turn Termalime into an open **Model Context Protocol
 
 ### Phase 2: Performance Telemetry (Transparency)
 *Gives us baseline visibility into model speeds before we introduce tool-calling latency.*
-- [x] Extract `eval_count` and `eval_duration` from Ollama's stream chunk in `chat.ts`.
+- [x] Extract `eval_count` and `eval_duration` from Ollama's stream chunk in `Chatbot.tsx`.
 - [x] Calculate and display tokens-per-second (tok/s) and time-to-first-token (TTFT) on assistant messages.
 - [x] Build the UI placeholder to display tool call execution times (e.g. `filesystem:read_file (14ms)`).
 
@@ -39,7 +39,6 @@ The objective of v0.7 is to turn Termalime into an open **Model Context Protocol
 *Grounded terminal awareness without noisy UI clutter.*
 - [x] Implement Rust backend commands to fetch CWD tree and git status.
 - [x] Modify `pty.rs` to extract and expose the last command output from the active terminal buffer.
-- [x] Build frontend state (`context.ts`) to manage active context payload.
 - [x] Real-time terminal `/proc/{pid}/cwd` shell process tracking and git branch detection in bottom status bar.
 - [x] Instant event-driven status bar refresh on command execution (`Enter` / newline) and tab switches.
 - [x] Discard noisy context pills/chips in favor of clean Copilot input bar and `Explain Terminal` shortcut (`Ctrl+Shift+E`).
@@ -48,7 +47,7 @@ The objective of v0.7 is to turn Termalime into an open **Model Context Protocol
 *Minimalist Don Norman design principles, decluttered containers, and rich terminal settings.*
 - [x] **Container De-cluttering**: Removed excess bounding walls, thick lime borders, and cluttered wrappers for a sleek, immersive dark Matrix aesthetic.
 - [x] **Model Selector Redesign**: Replaced awkward header dropdown with an elegant, compact trigger button in the chat footer with model status indicator.
-- [x] **Model Selector Modal (`ModelSelectorModal.tsx`)**: Search filter, category badges, subtle active indicators, and fast keyboard navigation.
+- [x] **Model Selector Modal (`ModelSelectorModal.tsx`)**: Search filter, subtle active indicators, and fast keyboard navigation (`↑`/`↓`/`Enter`/`Esc`).
 - [x] **Terminal Customization Suite**:
   - **Typography**: Monospace font family selector (`JetBrains Mono`, `Fira Code`, `Cascadia Code`, `Source Code Pro`, `System Monospace`), font size range slider (10-22px), and line height segmented control.
   - **Cursor Styling**: Shape picker (`█ Block`, `❘ Beam`, `_ Underline`) and cursor blinking toggle.
@@ -85,7 +84,7 @@ The objective of v0.7 is to turn Termalime into an open **Model Context Protocol
 - [x] **Performance Telemetry (Phase 2)**:
   - [x] Send a prompt in the chat panel (e.g. "Say hello and count to 5").
   - [x] Confirm tokens stream smoothly without UI freezes.
-  - [x] Once response completes, verify telemetry badges appear at the bottom-right of the assistant card (`X.X tok/s`, `X.XXs TTFT`, and total duration).
+  - [x] Once response completes, verify telemetry badges appear at the bottom-right of the assistant card (`X.X tok/s` and `X.XXs TTFT`).
 - [x] **MCP Server Lifecycle & Tool Execution (Phase 3)**:
   - [x] Navigate to Settings > "Model Context Protocol (MCP) Servers".
   - [x] Verify `termalime` Native Core Rust card appears at top of the server list with status green.
@@ -98,6 +97,26 @@ The objective of v0.7 is to turn Termalime into an open **Model Context Protocol
   - [x] Validate `snap/snapcraft.yaml` syntax and confinement permissions.
   - [x] Validate `com.termalime.Termalime.metainfo.xml` via `appstreamcli validate` (0 errors).
   - [x] Verify release builds for desktop app (`npm run build`) and website (`npm run build`).
+- [ ] **Performance Telemetry & TTFT Optimization (Phase 7)**:
+  - [x] **Fix TTFT Metric Calculation Bug**: In `Chatbot.tsx`, decouple true TTFT (time to first token from Ollama) from the multi-round ReAct tool loop duration so tool execution doesn't falsely inflate TTFT.
+  - [ ] **Ollama Cold-Start & Context Sizing**: Bound `num_ctx` to sensible defaults (4096-8192) for local 3B models to eliminate multi-gigabyte KV cache cold allocations that stall initial token delivery.
+  - [ ] **Context Window & History Pruning**: Replace indiscriminate 250-line terminal dumps and 16-turn raw history with smart context summarization and token-bounded sliding windows.
+  - [x] **Accelerate Native MCP Tools**: Optimize `workspace_search` in `src-tauri/src/mcp.rs` with early directory pruning (`.git`, `node_modules`, hidden files), `spawn_blocking`, symlink safety, and depth caps.
+  - [x] **Throttle Streamed Markdown Rendering**: Batch incoming streaming chunks (50ms flush window) in `Chatbot.tsx` to stop `ReactMarkdown` from re-parsing entire ASTs on every single token.
+- [ ] **Frontend Memory Leaks & Resource Review (Phase 8)**:
+  - [x] **Throttle ContextBar Polling**: Back off the aggressive 1.5s `get_system_context` timer to 6s with event-driven refreshes on terminal commands and focus.
+  - [ ] **Targeted Terminal Output Events**: Route `terminal-output` IPC events by `session_id` to stop background tabs from filtering every IPC packet.
+  - [x] **Chat History Retention**: Bound message array retention (200 messages) and add a Clear Chat control to prevent unbounded DOM growth.
+  - [ ] **XTerm Addon Lifecycle Audit**: Verify all `FitAddon`, `SearchAddon`, and event unlisten subscriptions cleanly dispose on tab close.
+- [x] **Security Audits & Dependency Hardening (Phase 9)**:
+  - [x] **NPM Vulnerability Remediation**: Resolved all `package.json` / `package-lock.json` vulnerabilities (`npm audit`: 0 vulnerabilities).
+  - [x] **Cargo Advisory Remediation**: Resolved all CVEs in `Cargo.lock` via `cargo update` + Tauri 2.13 upgrade (`cargo audit`: 0 vulnerabilities).
+  - [x] **MCP Command Execution Guardrails**: Implemented interactive user confirmation gates + Preflight risk scoring before `terminal_run_command` executes shell actions inside the Native MCP server.
+- [ ] **v0.7 MCP Feature Expansion & UX Polish (Phase 10)**:
+  - [ ] **Dynamic Tool Selection / Intent Routing**: Only inject tool schemas relevant to the user's prompt rather than bloating context with every active server's full JSON schema.
+  - [ ] **Visual Tool Execution Pipeline**: Add status badges, step duration meters, and expandable output previews for multi-step tool calls.
+  - [ ] **Workspace Write & Patch Tools**: Add native `workspace_write_file` / `workspace_replace_content` with git-style unified diff confirmations.
+  - [ ] **MCP Resources & Prompts Integration**: Expose terminal scrollback, system telemetry, and git diffs as standard MCP protocol resources.
 
 ---
 

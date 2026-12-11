@@ -4,13 +4,17 @@ pub mod pty;
 use std::{
     collections::HashMap,
     io::Read,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, watch, Mutex};
+
+const MAX_STREAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOOL_RESULT_BYTES: usize = 256 * 1024;
+const MAX_GIT_BRANCH_CACHE_ENTRIES: usize = 64;
+const MAX_WORKSPACE_TREE_ENTRIES: usize = 400;
+const MAX_WORKSPACE_TREE_BYTES: usize = 32 * 1024;
+const MAX_GIT_STATUS_BYTES: usize = 16 * 1024;
 
 const TERMINAL_BUFFER_MAX: usize = 16 * 1024;
 const TERMINAL_LINES_MAX: usize = 400;
@@ -50,32 +54,78 @@ use tauri::{AppHandle, Emitter, Manager, State};
 static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     // A total request timeout would cut off streamed chat responses that take
     // longer than the limit, so bound connect and per-read idle time instead.
+    // Disable redirects to prevent SSRF/exfiltration via malicious endpoints.
     Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .read_timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("failed to initialize reqwest client")
 });
 
 type ReaderHandle = tauri::async_runtime::JoinHandle<()>;
 
-fn resolve_ollama_url(input: &str) -> String {
+fn validate_ollama_url(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return "http://127.0.0.1:11434".to_string();
+        return Ok("http://127.0.0.1:11434".to_string());
     }
-    let mut url = trimmed.to_string();
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        url = format!("http://{}", url);
+    let lower = trimmed.to_ascii_lowercase();
+    let with_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.contains("://") {
+        return Err("Ollama host must use http:// or https://".to_string());
+    } else {
+        format!("http://{}", trimmed)
+    };
+
+    let parsed = reqwest::Url::parse(&with_scheme)
+        .map_err(|e| format!("Invalid Ollama host URL: {}", e))?;
+
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Ollama host must use http:// or https://".to_string());
     }
-    url.trim_end_matches('/').to_string()
+    if parsed.host_str().is_none() {
+        return Err("Ollama host must specify a valid hostname or IP".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Ollama host URL must not contain credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Ollama host URL must not contain query parameters or fragments".to_string());
+    }
+
+    let path = parsed.path();
+    if !path.is_empty() && path != "/" {
+        return Err("Ollama host URL must not contain a custom path".to_string());
+    }
+
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn build_ollama_endpoint(base: &str, path: &str) -> Result<String, String> {
+    let normalized = validate_ollama_url(base)?;
+    let base_url = reqwest::Url::parse(&format!("{}/", normalized))
+        .map_err(|e| format!("Invalid Ollama base URL: {}", e))?;
+    base_url
+        .join(path.trim_start_matches('/'))
+        .map(|u| u.to_string())
+        .map_err(|e| format!("Failed to construct Ollama endpoint: {}", e))
 }
 
 fn initial_ollama_host() -> String {
     if let Ok(host) = std::env::var("OLLAMA_HOST") {
         let trimmed = host.trim();
         if !trimmed.is_empty() {
-            return resolve_ollama_url(trimmed);
+            if let Ok(valid) = validate_ollama_url(trimmed) {
+                if let Ok(mut parsed) = reqwest::Url::parse(&valid) {
+                    if matches!(parsed.host_str(), Some("0.0.0.0") | Some("[::]")) {
+                        let _ = parsed.set_host(Some("127.0.0.1"));
+                        return parsed.as_str().trim_end_matches('/').to_string();
+                    }
+                }
+                return valid;
+            }
         }
     }
     "http://127.0.0.1:11434".to_string()
@@ -87,7 +137,8 @@ struct AppState {
     system_info: Arc<std::sync::Mutex<sysinfo::System>>,
     ollama_host: Arc<tokio::sync::RwLock<String>>,
     mcp_manager: mcp::McpManager,
-    chat_abort: Arc<AtomicBool>,
+    chat_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    pending_tool_confirmations: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
 }
 
 impl AppState {
@@ -95,11 +146,36 @@ impl AppState {
         self.ollama_host.read().await.clone()
     }
 
-    async fn set_ollama_host(&self, host: &str) -> String {
-        let resolved = resolve_ollama_url(host);
+    async fn set_ollama_host(&self, host: &str) -> Result<String, String> {
+        let resolved = validate_ollama_url(host)?;
         let mut guard = self.ollama_host.write().await;
         *guard = resolved.clone();
-        resolved
+        Ok(resolved)
+    }
+
+    async fn start_new_chat(&self) -> watch::Receiver<bool> {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut active = self.chat_cancel.lock().await;
+            if let Some(prev_tx) = active.replace(cancel_tx) {
+                let _ = prev_tx.send(true);
+            }
+        }
+        let mut pending = self.pending_tool_confirmations.lock().await;
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(false);
+        }
+        cancel_rx
+    }
+
+    async fn cancel_active_chat(&self) {
+        if let Some(tx) = self.chat_cancel.lock().await.take() {
+            let _ = tx.send(true);
+        }
+        let mut pending = self.pending_tool_confirmations.lock().await;
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(false);
+        }
     }
 }
 
@@ -116,39 +192,78 @@ impl Default for AppState {
             system_info: Arc::new(std::sync::Mutex::new(sys)),
             ollama_host: Arc::new(tokio::sync::RwLock::new(initial_ollama_host())),
             mcp_manager: mcp::McpManager::default(),
-            chat_abort: Arc::new(AtomicBool::new(false)),
+            chat_cancel: Default::default(),
+            pending_tool_confirmations: Default::default(),
         }
     }
 }
 
 fn strip_ansi_escapes(input: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Normal,
+        Esc,
+        EscSkipOne,
+        Csi,
+        Osc,
+        OscEsc,
+        StSeq,
+        StEsc,
+    }
+
     let mut out = String::with_capacity(input.len());
-    let mut in_escape = false;
-    let mut in_bracket = false;
+    let mut state = State::Normal;
 
     for c in input.chars() {
-        if c == '\x1b' {
-            in_escape = true;
-            in_bracket = false;
-            continue;
-        }
-        if in_escape {
-            if c == '[' {
-                in_bracket = true;
-                continue;
-            }
-            if in_bracket {
-                if ('@'..='~').contains(&c) {
-                    in_escape = false;
-                    in_bracket = false;
+        match state {
+            State::Normal => {
+                if c == '\x1b' {
+                    state = State::Esc;
+                } else if c != '\r' {
+                    out.push(c);
                 }
-                continue;
             }
-            in_escape = false;
-            continue;
-        }
-        if c != '\r' {
-            out.push(c);
+            State::Esc => match c {
+                '[' => state = State::Csi,
+                ']' => state = State::Osc,
+                'P' | '_' | '^' => state = State::StSeq, // DCS / APC / PM
+                '(' | ')' | '*' | '+' | '#' => state = State::EscSkipOne, // Charset designation (e.g. ESC ( B)
+                _ => state = State::Normal,
+            },
+            State::EscSkipOne => {
+                state = State::Normal;
+            }
+            State::Csi => {
+                if ('@'..='~').contains(&c) {
+                    state = State::Normal;
+                }
+            }
+            State::Osc => {
+                if c == '\x07' {
+                    state = State::Normal;
+                } else if c == '\x1b' {
+                    state = State::OscEsc;
+                }
+            }
+            State::OscEsc => {
+                if c == '\\' {
+                    state = State::Normal;
+                } else if c != '\x1b' {
+                    state = State::Osc;
+                }
+            }
+            State::StSeq => {
+                if c == '\x1b' {
+                    state = State::StEsc;
+                }
+            }
+            State::StEsc => {
+                if c == '\\' {
+                    state = State::Normal;
+                } else if c != '\x1b' {
+                    state = State::StSeq;
+                }
+            }
         }
     }
     out
@@ -410,6 +525,7 @@ async fn write_to_pty(request: WriteRequest) -> Result<(), String> {
     let bytes = data.into_bytes();
 
     tauri::async_runtime::spawn_blocking(move || {
+        PTY_REGISTRY.mark_active(&session_id);
         PTY_REGISTRY.with_session(&session_id, |session| session.write(&bytes))
     })
     .await
@@ -475,9 +591,10 @@ async fn ask_ollama(
     let model = model.unwrap_or_else(|| "llama3".to_string());
 
     let ollama_host = match host.as_deref() {
-        Some(h) if !h.trim().is_empty() => resolve_ollama_url(h),
+        Some(h) if !h.trim().is_empty() => validate_ollama_url(h)?,
         _ => state.get_ollama_host().await,
     };
+    let chat_endpoint = build_ollama_endpoint(&ollama_host, "api/chat")?;
 
     let mut messages = Vec::new();
 
@@ -531,18 +648,26 @@ async fn ask_ollama(
         "content": user_prompt,
     }));
 
-    state.chat_abort.store(false, Ordering::SeqCst);
+    // Atomically cancel any previous in-flight chat and register a fresh cancellation channel.
+    let mut cancel_rx = state.start_new_chat().await;
 
     let tools_schema = state.mcp_manager.get_ollama_tools_schema().await;
+    let mut tools_enabled = !tools_schema.is_empty();
 
     let max_tool_iterations = 4;
     let mut iteration = 0;
+    let mut done_emitted = false;
+    let mut was_cancelled = false;
 
-    while iteration < max_tool_iterations {
-        if state.chat_abort.load(Ordering::SeqCst) {
-            return Ok(());
+    while iteration <= max_tool_iterations {
+        if *cancel_rx.borrow() {
+            was_cancelled = true;
+            break;
         }
         iteration += 1;
+        // Allow up to `max_tool_iterations` tool rounds; on the final pass, omit tools
+        // so the model synthesizes a final answer and cleanly terminates streaming.
+        let allow_tools_this_turn = tools_enabled && iteration <= max_tool_iterations;
 
         let mut body = json!({
             "model": model,
@@ -550,21 +675,35 @@ async fn ask_ollama(
             "stream": true
         });
 
-        if !tools_schema.is_empty() {
+        if allow_tools_this_turn {
             body["tools"] = json!(tools_schema);
         }
 
-        let chat_endpoint = format!("{}/api/chat", ollama_host);
-        let response = client
-            .post(&chat_endpoint)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| err.to_string())?;
+        let response = tokio::select! {
+            _ = cancel_rx.changed() => {
+                was_cancelled = true;
+                break;
+            }
+            res = client.post(&chat_endpoint).json(&body).send() => {
+                res.map_err(|err| err.to_string())?
+            }
+        };
 
         if !response.status().is_success() {
             let status = response.status();
             let detail = response.text().await.unwrap_or_default();
+
+            // Many local Ollama models (e.g. gemma3, deepseek-r1, codellama) reject
+            // requests containing "tools" with HTTP 400. Automatically fall back once.
+            if allow_tools_this_turn
+                && status == reqwest::StatusCode::BAD_REQUEST
+                && detail.to_lowercase().contains("does not support tools")
+            {
+                tools_enabled = false;
+                iteration -= 1;
+                continue;
+            }
+
             let message = format!("Ollama responded with {}: {}", status, detail);
             emit_ollama_chunk(
                 &app_handle,
@@ -586,22 +725,52 @@ async fn ask_ollama(
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         let mut collected_tool_calls: Vec<OllamaToolCall> = Vec::new();
+        let mut assistant_text = String::new();
 
-        while let Some(chunk) = stream.next().await {
-            if state.chat_abort.load(Ordering::SeqCst) {
-                return Ok(());
-            }
+        loop {
+            let next_item = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    was_cancelled = true;
+                    break;
+                }
+                item = stream.next() => item,
+            };
+            let Some(chunk) = next_item else {
+                break;
+            };
             let data = chunk.map_err(|err| err.to_string())?;
+            if buffer.len() + data.len() > MAX_STREAM_BUFFER_BYTES {
+                return Err("Ollama response stream exceeded maximum line buffer size".to_string());
+            }
             buffer.extend_from_slice(&data);
-            process_ollama_buffer(&app_handle, &mut buffer, &mut collected_tool_calls)?;
+            if process_ollama_buffer(
+                &app_handle,
+                &mut buffer,
+                &mut collected_tool_calls,
+                &mut assistant_text,
+            )? {
+                done_emitted = true;
+            }
+        }
+
+        if was_cancelled || *cancel_rx.borrow() {
+            was_cancelled = true;
+            break;
         }
 
         if !buffer.is_empty() {
             buffer.push(b'\n');
-            process_ollama_buffer(&app_handle, &mut buffer, &mut collected_tool_calls)?;
+            if process_ollama_buffer(
+                &app_handle,
+                &mut buffer,
+                &mut collected_tool_calls,
+                &mut assistant_text,
+            )? {
+                done_emitted = true;
+            }
         }
 
-        if collected_tool_calls.is_empty() {
+        if collected_tool_calls.is_empty() || !allow_tools_this_turn {
             break;
         }
 
@@ -620,13 +789,14 @@ async fn ask_ollama(
 
         messages.push(json!({
             "role": "assistant",
-            "content": "",
+            "content": assistant_text,
             "tool_calls": tool_calls_json,
         }));
 
         for tc in &collected_tool_calls {
-            if state.chat_abort.load(Ordering::SeqCst) {
-                return Ok(());
+            if *cancel_rx.borrow() {
+                was_cancelled = true;
+                break;
             }
             let raw_name = &tc.function.name;
             let parts: Vec<&str> = raw_name.split("__").collect();
@@ -637,18 +807,100 @@ async fn ask_ollama(
                 raw_name.to_string()
             };
 
-            let res = state
-                .mcp_manager
-                .call_tool(server_name, &tool_name, tc.function.arguments.clone())
-                .await;
-            let (res_str, is_err, dur) = match res {
-                Ok(r) => (
-                    serde_json::to_string(&r.content).unwrap_or_default(),
-                    r.is_error,
-                    r.duration_ms,
-                ),
-                Err(e) => (format!("Error executing tool: {}", e), true, 0),
+            // Normalize JSON-stringified arguments BEFORE previewing/scoring so the
+            // confirmation UI always shows the exact command that will execute.
+            let normalized_args = mcp::normalize_arguments(tc.function.arguments.clone());
+
+            // Human-in-the-loop confirmation gate for shell command execution.
+            let is_shell_tool = (server_name == "termalime" || server_name == "native")
+                && tool_name == "terminal_run_command";
+            let mut approved = true;
+            if is_shell_tool {
+                let cmd_preview = normalized_args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let risk_score = suspicion_score(&cmd_preview);
+                let risk_reasons = collect_heuristic_reasons(&cmd_preview.to_lowercase());
+                let request_id = uuid::Uuid::new_v4().to_string();
+                let (tx, rx) = oneshot::channel::<bool>();
+                {
+                    let mut pending = state.pending_tool_confirmations.lock().await;
+                    pending.insert(request_id.clone(), tx);
+                }
+
+                let _ = app_handle.emit(
+                    "mcp-tool-confirm",
+                    json!({
+                        "request_id": request_id,
+                        "server_name": server_name,
+                        "tool_name": tool_name,
+                        "command": cmd_preview,
+                        "risk_score": risk_score,
+                        "risk_reasons": risk_reasons,
+                    }),
+                );
+
+                approved = tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        was_cancelled = true;
+                        false
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(120), rx) => {
+                        match res {
+                            Ok(Ok(val)) => val,
+                            _ => false,
+                        }
+                    }
+                };
+                state.pending_tool_confirmations.lock().await.remove(&request_id);
+
+                if was_cancelled || *cancel_rx.borrow() {
+                    was_cancelled = true;
+                    break;
+                }
+            }
+
+            let (mut res_str, is_err, dur) = if !approved {
+                (
+                    "Command execution was declined by the user.".to_string(),
+                    true,
+                    0,
+                )
+            } else {
+                let call_fut =
+                    state
+                        .mcp_manager
+                        .call_tool(server_name, &tool_name, normalized_args);
+                let res_opt = tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        was_cancelled = true;
+                        None
+                    }
+                    r = call_fut => Some(r),
+                };
+                let Some(res) = res_opt else {
+                    break;
+                };
+                match res {
+                    Ok(r) => (
+                        serde_json::to_string(&r.content).unwrap_or_default(),
+                        r.is_error,
+                        r.duration_ms,
+                    ),
+                    Err(e) => (format!("Error executing tool: {}", e), true, 0),
+                }
             };
+
+            if res_str.len() > MAX_TOOL_RESULT_BYTES {
+                let mut end = MAX_TOOL_RESULT_BYTES;
+                while end > 0 && !res_str.is_char_boundary(end) {
+                    end -= 1;
+                }
+                res_str.truncate(end);
+                res_str.push_str("\n...[tool output truncated]");
+            }
 
             let _ = app_handle.emit(
                 "mcp-tool-result",
@@ -669,16 +921,52 @@ async fn ask_ollama(
         }
     }
 
+    // Do NOT emit a late `done: true` if this request was cancelled; otherwise it
+    // could terminate a newly started chat stream on the shared event channel.
+    if !done_emitted && !was_cancelled && !*cancel_rx.borrow() {
+        emit_ollama_chunk(
+            &app_handle,
+            OllamaChunkPayload {
+                content: None,
+                done: true,
+                error: None,
+                eval_count: None,
+                eval_duration: None,
+                prompt_eval_count: None,
+                prompt_eval_duration: None,
+                total_duration: None,
+                tool_calls: None,
+            },
+        );
+    }
+
     Ok(())
 }
 
 #[tauri::command]
 async fn abort_chat(state: State<'_, AppState>) -> Result<(), String> {
-    state.chat_abort.store(true, Ordering::SeqCst);
+    state.cancel_active_chat().await;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
+async fn respond_mcp_tool_confirmation(
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    let tx = state
+        .pending_tool_confirmations
+        .lock()
+        .await
+        .remove(&request_id);
+    if let Some(sender) = tx {
+        let _ = sender.send(approved);
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn get_terminal_context(
     state: State<'_, AppState>,
     session_id: String,
@@ -699,11 +987,13 @@ async fn get_terminal_context(
 #[tauri::command]
 async fn check_ollama(state: State<'_, AppState>, host: Option<String>) -> Result<bool, String> {
     let ollama_host = match host.as_deref() {
-        Some(h) if !h.trim().is_empty() => resolve_ollama_url(h),
+        Some(h) if !h.trim().is_empty() => validate_ollama_url(h)?,
         _ => state.get_ollama_host().await,
     };
+    let endpoint = build_ollama_endpoint(&ollama_host, "api/tags")?;
     let response = HTTP_CLIENT
-        .get(format!("{}/api/tags", ollama_host))
+        .get(&endpoint)
+        .timeout(Duration::from_secs(3))
         .send()
         .await;
 
@@ -799,7 +1089,9 @@ fn cached_git_branch(cwd: Option<&str>) -> Option<String> {
 
     let key = dir.to_string();
     {
-        let cache = GIT_BRANCH_CACHE.lock().expect("git branch cache poisoned");
+        let cache = GIT_BRANCH_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some((checked_at, branch)) = cache.get(&key) {
             if checked_at.elapsed() < GIT_BRANCH_CACHE_TTL {
                 return branch.clone();
@@ -808,7 +1100,15 @@ fn cached_git_branch(cwd: Option<&str>) -> Option<String> {
     }
 
     let branch = detect_git_branch(Some(dir));
-    let mut cache = GIT_BRANCH_CACHE.lock().expect("git branch cache poisoned");
+    let mut cache = GIT_BRANCH_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_GIT_BRANCH_CACHE_ENTRIES {
+        cache.retain(|_, (ts, _)| ts.elapsed() < GIT_BRANCH_CACHE_TTL);
+        if cache.len() >= MAX_GIT_BRANCH_CACHE_ENTRIES {
+            cache.clear();
+        }
+    }
     cache.insert(key, (std::time::Instant::now(), branch.clone()));
     branch
 }
@@ -823,25 +1123,23 @@ async fn get_system_context(
     let username = env::var("USER").or_else(|_| env::var("USERNAME")).ok();
 
     let shell = env::var("SHELL")
+        .or_else(|_| env::var("COMSPEC"))
         .ok()
-        .and_then(|s| s.split('/').last().map(String::from));
+        .and_then(|s| s.split(['/', '\\']).last().map(String::from));
 
-    // Resolve cwd from the active terminal session, with fallback to HOME
-    let terminal_cwd = pty::PTY_REGISTRY.get_session_cwd(session_id.as_deref());
-
-    let cwd = terminal_cwd.clone().or_else(|| env::var("HOME").ok());
-
-    // Subprocess spawns and sysinfo refreshes block, so keep them off the
-    // async runtime's worker threads.
+    // Subprocess spawns, /proc lookups, and sysinfo refreshes block, so keep
+    // them off the async runtime's worker threads.
     let system_info = state.system_info.clone();
-    let blocking_cwd = cwd.clone();
-    let (hostname, git_branch, local_ip, cpu_usage, memory_usage) =
+    let (cwd, hostname, git_branch, local_ip, cpu_usage, memory_usage) =
         tauri::async_runtime::spawn_blocking(move || {
+            let terminal_cwd = pty::PTY_REGISTRY.get_session_cwd(session_id.as_deref());
+            let cwd = terminal_cwd
+                .or_else(|| env::var("HOME").or_else(|_| env::var("USERPROFILE")).ok());
             let hostname = hostname::get().ok().and_then(|h| h.into_string().ok());
-            let git_branch = cached_git_branch(blocking_cwd.as_deref());
+            let git_branch = cached_git_branch(cwd.as_deref());
             let local_ip = get_local_ip();
 
-            let mut sys = system_info.lock().expect("system info mutex poisoned");
+            let mut sys = system_info.lock().unwrap_or_else(|e| e.into_inner());
             sys.refresh_cpu();
             sys.refresh_memory();
 
@@ -854,19 +1152,14 @@ async fn get_system_context(
                 0.0
             };
 
-            (hostname, git_branch, local_ip, cpu, mem)
+            (cwd, hostname, git_branch, local_ip, cpu, mem)
         })
         .await
         .map_err(|err| err.to_string())?;
 
-    // Check if Ollama is online
-    let ollama_host = state.get_ollama_host().await;
-    let ollama_online = HTTP_CLIENT
-        .get(format!("{}/api/tags", ollama_host))
-        .send()
-        .await
-        .map(|res| res.status().is_success())
-        .unwrap_or(false);
+    // Ollama connectivity is checked directly by Chatbot via `check_ollama`;
+    // avoid adding a blocking network probe to every status-bar context poll.
+    let ollama_online = true;
 
     Ok(SystemContext {
         hostname,
@@ -898,11 +1191,13 @@ async fn list_ollama_models(
     host: Option<String>,
 ) -> Result<Vec<String>, String> {
     let ollama_host = match host.as_deref() {
-        Some(h) if !h.trim().is_empty() => resolve_ollama_url(h),
+        Some(h) if !h.trim().is_empty() => validate_ollama_url(h)?,
         _ => state.get_ollama_host().await,
     };
+    let endpoint = build_ollama_endpoint(&ollama_host, "api/tags")?;
     let response = HTTP_CLIENT
-        .get(format!("{}/api/tags", ollama_host))
+        .get(&endpoint)
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .map_err(|err| err.to_string())?;
@@ -924,7 +1219,7 @@ async fn list_ollama_models(
 
 #[tauri::command]
 async fn set_ollama_host(state: State<'_, AppState>, host: String) -> Result<String, String> {
-    Ok(state.set_ollama_host(&host).await)
+    state.set_ollama_host(&host).await
 }
 
 #[tauri::command]
@@ -954,7 +1249,7 @@ async fn analyze_command(
     }
 
     let ollama_host = match host.as_deref() {
-        Some(h) if !h.trim().is_empty() => resolve_ollama_url(h),
+        Some(h) if !h.trim().is_empty() => validate_ollama_url(h)?,
         _ => state.get_ollama_host().await,
     };
 
@@ -1001,7 +1296,7 @@ async fn analyze_command(
         "stream": false
     });
 
-    let chat_endpoint = format!("{}/api/chat", ollama_host);
+    let chat_endpoint = build_ollama_endpoint(&ollama_host, "api/chat")?;
     let response = HTTP_CLIENT
         .post(&chat_endpoint)
         .json(&body)
@@ -1476,7 +1771,7 @@ async fn repair_preflight_report(
         "stream": false
     });
 
-    let chat_endpoint = format!("{}/api/chat", host);
+    let chat_endpoint = build_ollama_endpoint(host, "api/chat")?;
     let response = HTTP_CLIENT
         .post(&chat_endpoint)
         .json(&body)
@@ -1536,7 +1831,7 @@ async fn fallback_text_summary(
         "stream": false
     });
 
-    let chat_endpoint = format!("{}/api/chat", host);
+    let chat_endpoint = build_ollama_endpoint(host, "api/chat")?;
     let response = HTTP_CLIENT
         .post(&chat_endpoint)
         .json(&body)
@@ -1574,7 +1869,9 @@ fn process_ollama_buffer(
     app_handle: &AppHandle,
     buffer: &mut Vec<u8>,
     collected_tool_calls: &mut Vec<OllamaToolCall>,
-) -> Result<(), String> {
+    assistant_text: &mut String,
+) -> Result<bool, String> {
+    let mut emitted_done = false;
     loop {
         let Some(position) = buffer.iter().position(|b| *b == b'\n') else {
             break;
@@ -1592,19 +1889,28 @@ fn process_ollama_buffer(
             serde_json::from_str(trimmed).map_err(|err| err.to_string())?;
 
         if let Some(msg) = &chunk.message {
+            if !msg.content.is_empty() {
+                assistant_text.push_str(&msg.content);
+            }
             if let Some(tcs) = &msg.tool_calls {
                 collected_tool_calls.extend(tcs.clone());
             }
         }
 
         let has_tools = !collected_tool_calls.is_empty();
-        handle_ollama_chunk(app_handle, chunk, has_tools);
+        if handle_ollama_chunk(app_handle, chunk, has_tools) {
+            emitted_done = true;
+        }
     }
 
-    Ok(())
+    Ok(emitted_done)
 }
 
-fn handle_ollama_chunk(app_handle: &AppHandle, chunk: OllamaResponseChunk, suppressing_done: bool) {
+fn handle_ollama_chunk(
+    app_handle: &AppHandle,
+    chunk: OllamaResponseChunk,
+    suppressing_done: bool,
+) -> bool {
     if let Some(error) = chunk.error {
         emit_ollama_chunk(
             app_handle,
@@ -1620,10 +1926,11 @@ fn handle_ollama_chunk(app_handle: &AppHandle, chunk: OllamaResponseChunk, suppr
                 tool_calls: None,
             },
         );
-        return;
+        return true;
     }
 
-    if chunk.done.unwrap_or(false) && !suppressing_done {
+    // Record eco savings on every completed inference turn, including tool-calling turns.
+    if chunk.done.unwrap_or(false) {
         if let Some(savings) = chunk.eco_savings() {
             emit_eco_savings(app_handle, savings);
         }
@@ -1650,7 +1957,7 @@ fn handle_ollama_chunk(app_handle: &AppHandle, chunk: OllamaResponseChunk, suppr
                 tool_calls: message.tool_calls,
             },
         );
-        return;
+        return is_done;
     }
 
     if is_done {
@@ -1668,7 +1975,10 @@ fn handle_ollama_chunk(app_handle: &AppHandle, chunk: OllamaResponseChunk, suppr
                 tool_calls: None,
             },
         );
+        return true;
     }
+
+    false
 }
 
 fn emit_ollama_chunk(app_handle: &AppHandle, payload: OllamaChunkPayload) {
@@ -2281,22 +2591,32 @@ mod tests {
 
     #[test]
     fn resolves_ollama_urls_properly() {
-        assert_eq!(resolve_ollama_url(""), "http://127.0.0.1:11434");
-        assert_eq!(resolve_ollama_url("   "), "http://127.0.0.1:11434");
+        assert_eq!(validate_ollama_url("").unwrap(), "http://127.0.0.1:11434");
+        assert_eq!(validate_ollama_url("   ").unwrap(), "http://127.0.0.1:11434");
         assert_eq!(
-            resolve_ollama_url("192.168.1.100:11434/"),
+            validate_ollama_url("192.168.1.100:11434/").unwrap(),
             "http://192.168.1.100:11434"
         );
         assert_eq!(
-            resolve_ollama_url("https://remote.ollama.lan:443/"),
-            "https://remote.ollama.lan:443"
+            validate_ollama_url("https://remote.ollama.lan:443/").unwrap(),
+            "https://remote.ollama.lan"
         );
+        assert!(validate_ollama_url("http://169.254.169.254/latest/meta-data/#").is_err());
+        assert!(validate_ollama_url("http://127.0.0.1:11434/?foo=bar").is_err());
+        assert!(validate_ollama_url("http://user:pass@127.0.0.1:11434").is_err());
+        assert!(validate_ollama_url("file:///etc/passwd").is_err());
     }
 
     #[test]
     fn strips_ansi_escape_sequences() {
         let text = "\x1b[32muser@host\x1b[0m:\x1b[34m~/code\x1b[0m$ ls -la\r\n";
         assert_eq!(strip_ansi_escapes(text), "user@host:~/code$ ls -la\n");
+
+        let osc_bel = "\x1b]0;termalime title\x07user@host:~$ echo ok\n";
+        assert_eq!(strip_ansi_escapes(osc_bel), "user@host:~$ echo ok\n");
+
+        let osc_st = "\x1b]7;file://host/home/user\x1b\\prompt$ ";
+        assert_eq!(strip_ansi_escapes(osc_st), "prompt$ ");
     }
 
     #[test]
@@ -2309,7 +2629,7 @@ mod tests {
     }
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn get_last_command_output(
     state: State<'_, AppState>,
     session_id: String,
@@ -2327,27 +2647,42 @@ async fn get_workspace_tree(
     cwd: Option<String>,
     max_depth: Option<usize>,
 ) -> Result<String, String> {
-    let dir = match cwd {
-        Some(c) if !c.trim().is_empty() => std::path::PathBuf::from(c),
-        _ => {
-            let term_cwd = pty::PTY_REGISTRY.get_session_cwd(session_id.as_deref());
-            match term_cwd {
-                Some(p) => std::path::PathBuf::from(p),
-                None => std::env::var("HOME")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            }
-        }
-    };
     let depth = max_depth.unwrap_or(2).min(5);
-    generate_workspace_tree(&dir, depth)
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = match cwd {
+            Some(c) if !c.trim().is_empty() => std::path::PathBuf::from(c),
+            _ => {
+                let term_cwd = pty::PTY_REGISTRY.get_session_cwd(session_id.as_deref());
+                match term_cwd {
+                    Some(p) => std::path::PathBuf::from(p),
+                    None => std::env::var("HOME")
+                        .or_else(|_| std::env::var("USERPROFILE"))
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                }
+            }
+        };
+        generate_workspace_tree(&dir, depth)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 fn generate_workspace_tree(root: &std::path::Path, max_depth: usize) -> Result<String, String> {
     let mut output = String::new();
     let root_name = root.file_name().and_then(|n| n.to_str()).unwrap_or(".");
     output.push_str(&format!("{}/\n", root_name));
-    let _ = build_tree_recursive(root, "", 1, max_depth, &mut output);
+    let mut entry_count = 0usize;
+    let mut truncated = false;
+    let _ = build_tree_recursive(
+        root,
+        "",
+        1,
+        max_depth,
+        &mut entry_count,
+        &mut truncated,
+        &mut output,
+    );
     Ok(output)
 }
 
@@ -2356,9 +2691,11 @@ fn build_tree_recursive(
     prefix: &str,
     current_depth: usize,
     max_depth: usize,
+    entry_count: &mut usize,
+    truncated: &mut bool,
     output: &mut String,
 ) -> Result<(), String> {
-    if current_depth > max_depth {
+    if current_depth > max_depth || *truncated {
         return Ok(());
     }
 
@@ -2386,12 +2723,22 @@ fn build_tree_recursive(
 
     let total = entries.len();
     for (i, entry) in entries.iter().enumerate() {
+        if *truncated {
+            break;
+        }
+        if *entry_count >= MAX_WORKSPACE_TREE_ENTRIES || output.len() >= MAX_WORKSPACE_TREE_BYTES {
+            *truncated = true;
+            output.push_str(&format!("{}└── … (truncated)\n", prefix));
+            break;
+        }
+        *entry_count += 1;
         let is_last = i == total - 1;
         let connector = if is_last { "└── " } else { "├── " };
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         let path = entry.path();
-        let is_dir = path.is_dir();
+        // Use file_type() so symlink directories are not recursively traversed.
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
 
         output.push_str(&format!(
             "{}{}{}{}\n",
@@ -2403,7 +2750,15 @@ fn build_tree_recursive(
 
         if is_dir && current_depth < max_depth {
             let next_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
-            let _ = build_tree_recursive(&path, &next_prefix, current_depth + 1, max_depth, output);
+            let _ = build_tree_recursive(
+                &path,
+                &next_prefix,
+                current_depth + 1,
+                max_depth,
+                entry_count,
+                truncated,
+                output,
+            );
         }
     }
 
@@ -2415,83 +2770,107 @@ async fn get_git_status(
     session_id: Option<String>,
     cwd: Option<String>,
 ) -> Result<String, String> {
-    let dir = match cwd {
-        Some(c) if !c.trim().is_empty() => std::path::PathBuf::from(c),
-        _ => {
-            let term_cwd = pty::PTY_REGISTRY.get_session_cwd(session_id.as_deref());
-            match term_cwd {
-                Some(p) => std::path::PathBuf::from(p),
-                None => return Ok(String::new()),
-            }
+    tauri::async_runtime::spawn_blocking(move || {
+        if !is_git_available() {
+            return Ok(String::new());
         }
-    };
 
-    let is_repo = std::process::Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(&dir)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if !is_repo {
-        return Ok(String::new());
-    }
-
-    let status_output = std::process::Command::new("git")
-        .arg("status")
-        .arg("--short")
-        .current_dir(&dir)
-        .output();
-
-    let diff_output = std::process::Command::new("git")
-        .arg("diff")
-        .arg("--stat")
-        .current_dir(&dir)
-        .output();
-
-    match (status_output, diff_output) {
-        (Ok(s), Ok(d)) if s.status.success() => {
-            let status_str = String::from_utf8_lossy(&s.stdout);
-            let diff_str = String::from_utf8_lossy(&d.stdout);
-            let branch = std::process::Command::new("git")
-                .arg("branch")
-                .arg("--show-current")
-                .current_dir(&dir)
-                .output()
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b.stdout).trim().to_string())
-                .unwrap_or_default();
-
-            let mut res = String::new();
-            if !branch.is_empty() {
-                res.push_str(&format!("On branch: {}\n\n", branch));
+        let dir = match cwd {
+            Some(c) if !c.trim().is_empty() => std::path::PathBuf::from(c),
+            _ => {
+                let term_cwd = pty::PTY_REGISTRY.get_session_cwd(session_id.as_deref());
+                match term_cwd {
+                    Some(p) => std::path::PathBuf::from(p),
+                    None => return Ok(String::new()),
+                }
             }
-            if !status_str.trim().is_empty() {
-                res.push_str("Changes:\n");
-                res.push_str(&status_str);
-            } else {
-                res.push_str("Working tree clean\n");
-            }
-            if !diff_str.trim().is_empty() {
-                res.push_str("\nDiff summary:\n");
-                res.push_str(&diff_str);
-            }
-            Ok(res)
+        };
+
+        let is_repo = std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if !is_repo {
+            return Ok(String::new());
         }
-        _ => Ok(String::new()),
-    }
+
+        let status_output = std::process::Command::new("git")
+            .args(["status", "--short"])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+
+        let diff_output = std::process::Command::new("git")
+            .args(["diff", "--stat"])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+
+        match (status_output, diff_output) {
+            (Ok(s), Ok(d)) if s.status.success() => {
+                let status_str = String::from_utf8_lossy(&s.stdout);
+                let diff_str = String::from_utf8_lossy(&d.stdout);
+                let branch = std::process::Command::new("git")
+                    .args(["branch", "--show-current"])
+                    .current_dir(&dir)
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b.stdout).trim().to_string())
+                    .unwrap_or_default();
+
+                let mut res = String::new();
+                if !branch.is_empty() {
+                    res.push_str(&format!("On branch: {}\n\n", branch));
+                }
+                if !status_str.trim().is_empty() {
+                    res.push_str("Changes:\n");
+                    res.push_str(&status_str);
+                } else {
+                    res.push_str("Working tree clean\n");
+                }
+                if !diff_str.trim().is_empty() {
+                    res.push_str("\nDiff summary:\n");
+                    res.push_str(&diff_str);
+                }
+                if res.len() > MAX_GIT_STATUS_BYTES {
+                    let mut end = MAX_GIT_STATUS_BYTES;
+                    while end > 0 && !res.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    res.truncate(end);
+                    res.push_str("\n… (truncated)\n");
+                }
+                Ok(res)
+            }
+            _ => Ok(String::new()),
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
 async fn mcp_load_config() -> Result<mcp::McpConfigFile, String> {
-    mcp::load_mcp_config()
+    tauri::async_runtime::spawn_blocking(mcp::load_mcp_config)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn mcp_save_config(config: mcp::McpConfigFile) -> Result<(), String> {
-    mcp::save_mcp_config(&config)
+async fn mcp_save_config(
+    state: State<'_, AppState>,
+    config: mcp::McpConfigFile,
+) -> Result<(), String> {
+    state.mcp_manager.save_config_async(config).await
 }
 
 #[tauri::command]
@@ -2538,6 +2917,12 @@ async fn mcp_call_tool(
     tool_name: String,
     arguments: serde_json::Value,
 ) -> Result<mcp::McpCallResult, String> {
+    if (server_id == "termalime" || server_id == "native") && tool_name == "terminal_run_command" {
+        return Err(
+            "Direct execution of terminal_run_command via IPC is disabled; use the confirmed chat flow."
+                .to_string(),
+        );
+    }
     state
         .mcp_manager
         .call_tool(&server_id, &tool_name, arguments)
@@ -2586,6 +2971,7 @@ pub fn run() {
             resize_pty,
             ask_ollama,
             abort_chat,
+            respond_mcp_tool_confirmation,
             check_ollama,
             list_ollama_models,
             get_terminal_context,

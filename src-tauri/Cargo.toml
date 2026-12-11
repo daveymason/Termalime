@@ -29,7 +29,7 @@ once_cell = "1"
 portable-pty = "0.8"
 uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "process", "io-util", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "process", "io-util", "fs", "time"] }
 futures-util = "0.3"
 json5 = "0.4"
 hostname = "0.4"

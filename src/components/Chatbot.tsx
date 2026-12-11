@@ -6,25 +6,29 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Eraser,
   Loader2,
-  Mic,
-  Paperclip,
   Play,
   RefreshCcw,
   SendHorizonal,
+  ShieldAlert,
   Square,
   TerminalSquare,
   Trash2,
   UserRound,
   WifiOff,
+  X,
 } from "lucide-react";
-import { FormEvent, KeyboardEvent, memo, useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { PERSONA_DESCRIPTIONS, useSettings } from "../state/settings";
 import ModelSelectorModal from "./ModelSelectorModal";
 
 type ChatRole = "user" | "assistant";
+
+const MAX_CHAT_MESSAGES = 200;
+const STREAM_FLUSH_MS = 50;
 
 export type TelemetryData = {
   tokPerSec?: number;
@@ -43,6 +47,15 @@ export type ToolExecution = {
   details?: string;
 };
 
+type McpToolConfirmPayload = {
+  request_id: string;
+  server_name: string;
+  tool_name: string;
+  command: string;
+  risk_score: number;
+  risk_reasons: string[];
+};
+
 type ChatMessage = {
   id: string;
   role: ChatRole;
@@ -57,7 +70,7 @@ type ChatMessage = {
 type OllamaToolCall = {
   function: {
     name: string;
-    arguments: any;
+    arguments: Record<string, unknown> | string | unknown;
   };
 };
 
@@ -85,12 +98,30 @@ const formatTimestamp = (value: number) =>
     minute: "2-digit",
   }).format(value);
 
+function isConnectionFailure(errMsg: string): boolean {
+  const lower = errMsg.toLowerCase();
+  if (lower.startsWith("ollama responded with")) {
+    return false;
+  }
+  return (
+    lower.includes("error sending request") ||
+    lower.includes("connection refused") ||
+    lower.includes("timed out") ||
+    lower.includes("dns error") ||
+    lower.includes("tcp connect") ||
+    lower.includes("unable to reach ollama")
+  );
+}
+
 interface ChatbotProps {
   sessionId?: string | null;
+  queuedPrompt?: { prompt: string; autoSend?: boolean } | null;
+  onQueuedPromptConsumed?: () => void;
 }
 
 type MessageItemProps = {
   message: ChatMessage;
+  preflightEnabled: boolean;
   onCopy: (message: ChatMessage) => void;
   onDelete: (messageId: string) => void;
 };
@@ -98,13 +129,25 @@ type MessageItemProps = {
 type CodeBlockProps = React.HTMLAttributes<HTMLElement> & {
   className?: string;
   children?: React.ReactNode;
+  preflightEnabled?: boolean;
+  isBlock?: boolean;
+  node?: unknown;
 };
 
-const CodeBlock = ({ className, children, ...props }: CodeBlockProps) => {
+const CodeBlock = ({ className, children, preflightEnabled, isBlock, node: _node, ...props }: CodeBlockProps) => {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const match = /language-(\w+)/.exec(className || "");
   const rawText = String(children ?? "").replace(/\n$/, "");
-  const isInline = !match && !rawText.includes("\n");
+  const isInline = !isBlock && !match && !rawText.includes("\n");
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   if (isInline) {
     return (
@@ -120,7 +163,13 @@ const CodeBlock = ({ className, children, ...props }: CodeBlockProps) => {
     try {
       await navigator.clipboard.writeText(rawText);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch (err) {
       console.error("Failed to copy code snippet", err);
     }
@@ -128,13 +177,13 @@ const CodeBlock = ({ className, children, ...props }: CodeBlockProps) => {
 
   const handleRun = () => {
     window.dispatchEvent(
-      new CustomEvent("termalime:run-command", { detail: rawText.trim() })
+      new CustomEvent("termalime:run-command", { detail: rawText.trim() }),
     );
   };
 
   const handleInsert = () => {
     window.dispatchEvent(
-      new CustomEvent("termalime:insert-command", { detail: rawText.trim() })
+      new CustomEvent("termalime:insert-command", { detail: rawText.trim() }),
     );
   };
 
@@ -146,10 +195,10 @@ const CodeBlock = ({ className, children, ...props }: CodeBlockProps) => {
           <button
             type="button"
             className="chat-code-btn"
-            onClick={handleCopy}
+            onClick={() => void handleCopy()}
             title="Copy command snippet"
           >
-            {copied ? <Check size={12} style={{ color: "var(--matrix-neon)" }} /> : <Copy size={12} />}
+            {copied ? <Check size={12} style={{ color: "var(--ui-accent)" }} /> : <Copy size={12} />}
             <span>{copied ? "Copied" : "Copy"}</span>
           </button>
           <button
@@ -165,7 +214,11 @@ const CodeBlock = ({ className, children, ...props }: CodeBlockProps) => {
             type="button"
             className="chat-code-btn chat-code-btn--run"
             onClick={handleRun}
-            title="Run command in terminal (guarded by Preflight)"
+            title={
+              preflightEnabled
+                ? "Run command in terminal (guarded by Preflight)"
+                : "Run command in active terminal"
+            }
           >
             <Play size={12} />
             <span>Run</span>
@@ -181,16 +234,28 @@ const CodeBlock = ({ className, children, ...props }: CodeBlockProps) => {
   );
 };
 
-const markdownComponents = {
-  code: CodeBlock,
-};
-
-const MessageItem = memo(({ message, onCopy, onDelete }: MessageItemProps) => {
+const MessageItem = memo(({ message, preflightEnabled, onCopy, onDelete }: MessageItemProps) => {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 
   const toggleTool = (id: string) => {
     setExpandedTools((prev) => ({ ...prev, [id]: !prev[id] }));
   };
+
+  const markdownComponents = useMemo(
+    () => ({
+      pre: ({ children }: { children?: React.ReactNode }) => {
+        if (children && typeof children === "object" && "props" in children) {
+          const child = children as React.ReactElement<CodeBlockProps>;
+          return <CodeBlock {...child.props} isBlock preflightEnabled={preflightEnabled} />;
+        }
+        return <pre className="chat-code-block__pre">{children}</pre>;
+      },
+      code: (props: CodeBlockProps) => (
+        <CodeBlock {...props} preflightEnabled={preflightEnabled} />
+      ),
+    }),
+    [preflightEnabled],
+  );
 
   return (
     <article className={clsx("chat-message", `chat-message--${message.role}`)}>
@@ -221,25 +286,37 @@ const MessageItem = memo(({ message, onCopy, onDelete }: MessageItemProps) => {
         {message.pending && <span className="typing-dot">●</span>}
       </header>
 
-      {/* Phase 2 & 3: MCP Tool Call Accordions */}
+      {/* MCP Tool Call Accordions */}
       {message.toolCalls && message.toolCalls.length > 0 && (
         <div className="tool-call-list">
-          {message.toolCalls.map((tool) => (
-            <div key={tool.id} className="tool-call-card">
-              <div className="tool-call-header" onClick={() => toggleTool(tool.id)}>
-                <span className="tool-call-title">
-                  {expandedTools[tool.id] ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                  <code>{tool.serverName}:{tool.toolName}</code>
-                </span>
-                <span className="tool-call-duration">
-                  {tool.durationMs != null ? `(${tool.durationMs}ms)` : `running…`}
-                </span>
+          {message.toolCalls.map((tool) => {
+            const expanded = Boolean(expandedTools[tool.id]);
+            return (
+              <div key={tool.id} className="tool-call-card">
+                <button
+                  type="button"
+                  className="tool-call-header"
+                  aria-expanded={expanded}
+                  onClick={() => toggleTool(tool.id)}
+                >
+                  <span className="tool-call-title">
+                    {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    <code>{tool.serverName}:{tool.toolName}</code>
+                  </span>
+                  <span className={clsx("tool-call-duration", tool.status === "error" && "tool-call-duration--error")}>
+                    {tool.status === "running"
+                      ? "running…"
+                      : tool.durationMs != null
+                        ? `${tool.status === "error" ? "error · " : ""}${tool.durationMs}ms`
+                        : tool.status}
+                  </span>
+                </button>
+                {expanded && tool.details && (
+                  <pre className="tool-call-details">{tool.details}</pre>
+                )}
               </div>
-              {expandedTools[tool.id] && tool.details && (
-                <pre className="tool-call-details">{tool.details}</pre>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -277,7 +354,7 @@ const MessageItem = memo(({ message, onCopy, onDelete }: MessageItemProps) => {
 
 MessageItem.displayName = "MessageItem";
 
-const Chatbot = ({ sessionId }: ChatbotProps) => {
+const Chatbot = ({ sessionId, queuedPrompt, onQueuedPromptConsumed }: ChatbotProps) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
@@ -289,20 +366,65 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
   const [checkingOllama, setCheckingOllama] = useState(false);
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [modelModalNotice, setModelModalNotice] = useState<string | null>(null);
-  // Prompt queued by Explain while no model was selected; sent once one is picked.
+  const [confirmClearChat, setConfirmClearChat] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<McpToolConfirmPayload | null>(null);
+
   const pendingPromptRef = useRef<string | null>(null);
   const responseIdRef = useRef<string | null>(null);
   const responseBufferRef = useRef<string>("");
+  const streamFlushTimerRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
   const promptStartTimeRef = useRef<number>(0);
   const firstTokenReceivedRef = useRef<boolean>(false);
   const ttftMsRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const modelRef = useRef(model);
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  const isStreamingRef = useRef(isStreaming);
   const { settings } = useSettings();
 
   useEffect(() => {
     modelRef.current = model;
   }, [model]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    isStreamingRef.current = isStreaming;
+  }, [isStreaming]);
+
+  const flushStreamBuffer = useCallback(() => {
+    if (streamFlushTimerRef.current !== null) {
+      window.clearTimeout(streamFlushTimerRef.current);
+      streamFlushTimerRef.current = null;
+    }
+    const activeId = responseIdRef.current;
+    if (!activeId) return;
+    const buffered = responseBufferRef.current;
+    setMessages((prev) =>
+      prev.map((message) =>
+        message.id === activeId ? { ...message, content: buffered } : message,
+      ),
+    );
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+      }
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+      }
+      if (isStreamingRef.current || responseIdRef.current) {
+        invoke("abort_chat").catch(() => {});
+      }
+    };
+  }, []);
 
   const handleCopyMessage = useCallback(async (message: ChatMessage) => {
     const text = message.content?.trim();
@@ -342,18 +464,53 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
       setMessages((prev) => prev.filter((message) => message.id !== messageId));
 
       if (responseIdRef.current === messageId) {
+        if (streamFlushTimerRef.current !== null) {
+          window.clearTimeout(streamFlushTimerRef.current);
+          streamFlushTimerRef.current = null;
+        }
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
         responseIdRef.current = null;
         responseBufferRef.current = "";
+        setPendingConfirm(null);
         setIsStreaming(false);
+        invoke("abort_chat").catch(() => {});
       }
     },
-    [setIsStreaming],
+    [],
   );
+
+  const handleClearChat = useCallback(() => {
+    if (!confirmClearChat) {
+      setConfirmClearChat(true);
+      return;
+    }
+    setConfirmClearChat(false);
+    setMessages([]);
+    setChatError(null);
+  }, [confirmClearChat]);
+
+  const handleToolConfirmation = useCallback(async (approved: boolean) => {
+    const current = pendingConfirm;
+    if (!current) return;
+    setPendingConfirm(null);
+    try {
+      await invoke("respond_mcp_tool_confirmation", {
+        request_id: current.request_id,
+        approved,
+      });
+    } catch (err) {
+      console.error("Failed to send MCP tool confirmation", err);
+    }
+  }, [pendingConfirm]);
 
   const refreshModels = useCallback(async () => {
     setLoadingModels(true);
     try {
       const models = await invoke<string[]>("list_ollama_models", { host: settings.ollamaHost });
+      setOllamaOnline(true);
       setModelOptions(models);
       if (models.length === 0) {
         setModel("");
@@ -363,18 +520,21 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
             : "No local Ollama models found. Run `ollama pull <model>` and retry.",
         );
       } else {
-        setChatError((prev) => (prev?.includes("No local Ollama") ? null : prev));
+        setChatError((prev) => (prev?.includes("No local Ollama") || prev?.includes("Ollama isn't responding") ? null : prev));
         if (!models.includes(modelRef.current)) {
           setModel(models[0]);
         }
       }
     } catch (error) {
       console.error(error);
-      setChatError(
+      const errMsg =
         typeof error === "string"
           ? error
-          : "Couldn't load the list of local Ollama models.",
-      );
+          : "Couldn't load the list of local Ollama models.";
+      if (isConnectionFailure(errMsg)) {
+        setOllamaOnline(false);
+      }
+      setChatError(errMsg);
     } finally {
       setLoadingModels(false);
     }
@@ -411,19 +571,36 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
       const activeResponseId = responseIdRef.current;
 
       if (payload.error) {
+        if (streamFlushTimerRef.current !== null) {
+          window.clearTimeout(streamFlushTimerRef.current);
+          streamFlushTimerRef.current = null;
+        }
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
+        const buffered = responseBufferRef.current;
         responseBufferRef.current = "";
         setChatError(payload.error);
         setIsStreaming(false);
-        setOllamaOnline(false);
+        setPendingConfirm(null);
+        if (isConnectionFailure(payload.error)) {
+          setOllamaOnline(false);
+        }
         if (activeResponseId) {
           setMessages((prev) =>
             prev.map((message) =>
               message.id === activeResponseId
                 ? {
-                  ...message,
-                  pending: false,
-                  content: message.content || payload.error || "Ollama error",
-                }
+                    ...message,
+                    pending: false,
+                    content: buffered || message.content || payload.error || "Ollama error",
+                    toolCalls: message.toolCalls?.map((t) =>
+                      t.status === "running"
+                        ? { ...t, status: "error", details: payload.error || "Aborted" }
+                        : t,
+                    ),
+                  }
                 : message,
             ),
           );
@@ -440,56 +617,56 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
           ttftMsRef.current = Date.now() - promptStartTimeRef.current;
         }
 
-        const nextContent = responseBufferRef.current + payload.content;
-        responseBufferRef.current = nextContent;
-
-        setMessages((prev) =>
-          prev.map((message) =>
-            message.id === activeResponseId
-              ? {
-                ...message,
-                content: nextContent,
-                pending: !payload.done,
-              }
-              : message,
-          ),
-        );
+        responseBufferRef.current += payload.content;
+        if (streamFlushTimerRef.current === null) {
+          streamFlushTimerRef.current = window.setTimeout(flushStreamBuffer, STREAM_FLUSH_MS);
+        }
       }
 
-      // Handle tool calls returned by model (Phase 3)
+      // Handle tool calls returned by model
       if (payload.tool_calls && payload.tool_calls.length > 0 && activeResponseId) {
-        for (const tc of payload.tool_calls) {
+        if (!firstTokenReceivedRef.current && promptStartTimeRef.current > 0) {
+          firstTokenReceivedRef.current = true;
+          ttftMsRef.current = Date.now() - promptStartTimeRef.current;
+        }
+        if (responseBufferRef.current.length > 0 && !responseBufferRef.current.endsWith("\n\n")) {
+          responseBufferRef.current += "\n\n";
+        }
+        flushStreamBuffer();
+        const newCalls: ToolExecution[] = payload.tool_calls.map((tc) => {
           const rawName = tc.function.name;
           const parts = rawName.split("__");
           const serverName = parts[0] || "mcp";
           const toolName = parts.slice(1).join("__") || rawName;
-          const toolCallId = createId();
+          return {
+            id: createId(),
+            serverName,
+            toolName,
+            status: "running",
+          };
+        });
 
-          setMessages((prev) =>
-            prev.map((msg) => {
-              if (msg.id !== activeResponseId) return msg;
-              const existing = msg.toolCalls || [];
-              if (existing.some((t) => t.toolName === toolName && t.serverName === serverName)) {
-                return msg;
-              }
-              return {
-                ...msg,
-                toolCalls: [
-                  ...existing,
-                  {
-                    id: toolCallId,
-                    serverName,
-                    toolName,
-                    status: "running",
-                  },
-                ],
-              };
-            }),
-          );
-        }
+        setMessages((prev) =>
+          prev.map((msg) => {
+            if (msg.id !== activeResponseId) return msg;
+            return {
+              ...msg,
+              toolCalls: [...(msg.toolCalls || []), ...newCalls],
+            };
+          }),
+        );
       }
 
       if (payload.done) {
+        if (streamFlushTimerRef.current !== null) {
+          window.clearTimeout(streamFlushTimerRef.current);
+          streamFlushTimerRef.current = null;
+        }
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
+
         let tokPerSec: number | undefined;
         let evalDurationMs: number | undefined;
         if (payload.eval_duration && payload.eval_count) {
@@ -514,14 +691,21 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
           totalDurationMs,
         };
 
+        const finalContent = responseBufferRef.current;
         if (activeResponseId) {
           setMessages((prev) =>
             prev.map((msg) =>
               msg.id === activeResponseId
                 ? {
                     ...msg,
+                    content: finalContent || msg.content,
                     pending: false,
                     telemetry,
+                    toolCalls: msg.toolCalls?.map((t) =>
+                      t.status === "running"
+                        ? { ...t, status: "error", details: "Interrupted before completion" }
+                        : t,
+                    ),
                   }
                 : msg,
             ),
@@ -530,18 +714,20 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
 
         responseIdRef.current = null;
         responseBufferRef.current = "";
+        setPendingConfirm(null);
         setIsStreaming(false);
       }
     },
-    [],
+    [flushStreamBuffer],
   );
 
   // Auto-retry connection on startup with exponential backoff
   useEffect(() => {
     let cancelled = false;
     let retryCount = 0;
+    let retryTimer: number | null = null;
     const maxRetries = 5;
-    const baseDelay = 1000; // 1 second
+    const baseDelay = 1000;
 
     const attemptConnection = async () => {
       if (cancelled) return;
@@ -550,8 +736,8 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
 
       if (!success && !cancelled && retryCount < maxRetries) {
         retryCount++;
-        const delay = baseDelay * Math.pow(1.5, retryCount - 1); // 1s, 1.5s, 2.25s, 3.4s, 5s
-        setTimeout(() => {
+        const delay = baseDelay * Math.pow(1.5, retryCount - 1);
+        retryTimer = window.setTimeout(() => {
           attemptConnection().catch((error) => console.error(error));
         }, delay);
       }
@@ -561,6 +747,9 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
 
     return () => {
       cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
     };
   }, [refreshHealth]);
 
@@ -568,12 +757,11 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
     let active = true;
     let unlisten: UnlistenFn | undefined;
     let unlistenTool: UnlistenFn | undefined;
+    let unlistenConfirm: UnlistenFn | undefined;
 
     const attach = async () => {
       const unsub = await listen<OllamaChunkPayload>("ollama-chunk", (event) => {
-        if (!active) {
-          return;
-        }
+        if (!active) return;
         handleAssistantChunk(event.payload);
       });
 
@@ -587,36 +775,54 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
       }>("mcp-tool-result", (event) => {
         if (!active) return;
         const data = event.payload;
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.toolCalls &&
-            msg.toolCalls.some(
-              (t) => t.toolName === data.tool_name || t.serverName === data.server_name
-            )
-              ? {
-                  ...msg,
-                  toolCalls: msg.toolCalls.map((t) =>
-                    t.toolName === data.tool_name || (t.serverName === data.server_name && t.status === "running")
-                      ? {
-                          ...t,
-                          durationMs: data.duration_ms,
-                          status: data.is_error ? "error" : "success",
-                          details: data.content,
-                        }
-                      : t,
-                  ),
-                }
-              : msg,
-          ),
+        // Clear any pending confirmation banner for this tool (e.g., if backend 120s timeout expired)
+        setPendingConfirm((curr) =>
+          curr && curr.server_name === data.server_name && curr.tool_name === data.tool_name
+            ? null
+            : curr,
         );
+        const activeId = responseIdRef.current;
+        if (!activeId) return;
+
+        setMessages((prev) =>
+          prev.map((msg) => {
+            if (msg.id !== activeId || !msg.toolCalls) return msg;
+            let matched = false;
+            const nextTools = msg.toolCalls.map((t) => {
+              if (
+                !matched &&
+                t.status === "running" &&
+                t.serverName === data.server_name &&
+                t.toolName === data.tool_name
+              ) {
+                matched = true;
+                return {
+                  ...t,
+                  durationMs: data.duration_ms,
+                  status: data.is_error ? ("error" as const) : ("success" as const),
+                  details: data.content,
+                };
+              }
+              return t;
+            });
+            return matched ? { ...msg, toolCalls: nextTools } : msg;
+          }),
+        );
+      });
+
+      const unsubConfirm = await listen<McpToolConfirmPayload>("mcp-tool-confirm", (event) => {
+        if (!active) return;
+        setPendingConfirm(event.payload);
       });
 
       if (!active) {
         unsub();
         unsubTool();
+        unsubConfirm();
       } else {
         unlisten = unsub;
         unlistenTool = unsubTool;
+        unlistenConfirm = unsubConfirm;
       }
     };
 
@@ -626,204 +832,279 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
       active = false;
       unlisten?.();
       unlistenTool?.();
+      unlistenConfirm?.();
     };
   }, [handleAssistantChunk]);
 
   useEffect(() => {
-    // Smooth scrolling restarts its animation on every streamed chunk, so
-    // fall back to an instant scroll while a response is streaming.
+    const el = chatScrollRef.current;
+    // Only auto-scroll during streaming if the user is already near the bottom
+    if (isStreaming && el) {
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (distanceFromBottom > 120) {
+        return;
+      }
+    }
     bottomRef.current?.scrollIntoView({ behavior: isStreaming ? "auto" : "smooth" });
-  }, [messages, isStreaming]);
+  }, [messages, isStreaming, pendingConfirm]);
 
-  const sendPrompt = useCallback(async (customPrompt?: string, modelOverride?: string) => {
-    const rawPrompt = typeof customPrompt === "string" ? customPrompt : input;
-    const trimmed = rawPrompt.trim();
-    if (!trimmed || isStreaming) {
-      return;
-    }
-
-    if (ollamaOnline === false) {
-      setChatError("Ollama is offline. Start it and retry.");
-      if (!checkingOllama) {
-        refreshHealth().catch((error) => console.error(error));
+  const sendPrompt = useCallback(
+    async (customPrompt?: string, modelOverride?: string) => {
+      const rawPrompt = typeof customPrompt === "string" ? customPrompt : input;
+      const trimmed = rawPrompt.trim();
+      if (!trimmed || isStreaming) {
+        return;
       }
-      return;
-    }
 
-    const activeModel = modelOverride || model;
-
-    if (!activeModel) {
-      setChatError("No local Ollama models are available yet.");
-      if (!checkingOllama) {
-        refreshModels().catch((error) => console.error(error));
+      if (ollamaOnline === false) {
+        setChatError("Ollama is offline. Start it and retry.");
+        if (!checkingOllama) {
+          refreshHealth().catch((error) => console.error(error));
+        }
+        return;
       }
-      return;
-    }
 
-    const timestamp = Date.now();
-    promptStartTimeRef.current = timestamp;
-    firstTokenReceivedRef.current = false;
-    ttftMsRef.current = null;
+      const activeModel = modelOverride || modelRef.current;
 
-    const userMessage: ChatMessage = {
-      id: createId(),
-      role: "user",
-      content: trimmed,
-      timestamp,
-    };
-    const assistantMessage: ChatMessage = {
-      id: createId(),
-      role: "assistant",
-      content: "",
-      pending: true,
-      model: activeModel,
-      timestamp,
-    };
+      if (!activeModel) {
+        setChatError("No local Ollama models are available yet.");
+        if (!checkingOllama) {
+          refreshModels().catch((error) => console.error(error));
+        }
+        return;
+      }
 
-    responseIdRef.current = assistantMessage.id;
-    responseBufferRef.current = "";
-    setMessages((prev) => [...prev, userMessage, assistantMessage]);
-    setInput("");
-    setIsStreaming(true);
-    setChatError(null);
+      const timestamp = Date.now();
+      promptStartTimeRef.current = timestamp;
+      firstTokenReceivedRef.current = false;
+      ttftMsRef.current = null;
 
-    let terminalContext: string | null = null;
-    if (settings.includeTerminalContext && sessionId) {
+      const userMessage: ChatMessage = {
+        id: createId(),
+        role: "user",
+        content: trimmed,
+        timestamp,
+      };
+      const assistantMessage: ChatMessage = {
+        id: createId(),
+        role: "assistant",
+        content: "",
+        pending: true,
+        model: activeModel,
+        timestamp,
+      };
+
+      const previousHistory = messagesRef.current
+        .filter(
+          (m) =>
+            !m.pending &&
+            m.content.trim().length > 0 &&
+            (m.role === "user" || m.role === "assistant"),
+        )
+        .slice(-16)
+        .map((m) => ({
+          role: m.role,
+          content: m.content.trim(),
+        }));
+
+      responseIdRef.current = assistantMessage.id;
+      responseBufferRef.current = "";
+      setMessages((prev) => [...prev, userMessage, assistantMessage].slice(-MAX_CHAT_MESSAGES));
+      setInput("");
+      setIsStreaming(true);
+      setChatError(null);
+      setConfirmClearChat(false);
+
+      let terminalContext: string | null = null;
+      if (settings.includeTerminalContext && sessionId) {
+        try {
+          const context = await invoke<TerminalContextPayload>("get_terminal_context", {
+            session_id: sessionId,
+            max_lines: 250,
+          });
+          const trimmedContext = context.last_lines?.trim();
+          if (trimmedContext) {
+            terminalContext = trimmedContext;
+          }
+        } catch (error) {
+          console.warn("Unable to fetch terminal context", error);
+        }
+      }
+
+      // User may have clicked Stop while terminal context was being fetched
+      if (responseIdRef.current !== assistantMessage.id) {
+        return;
+      }
+
+      const personaDescription = PERSONA_DESCRIPTIONS[settings.persona];
+      const personaPrompt = `Persona directive: Adopt the ${settings.persona} persona – ${personaDescription}`;
+      const systemPrompt = settings.systemPrompt?.trim();
+
+      const requestPayload: Record<string, unknown> = {
+        prompt: trimmed,
+        model: activeModel,
+        host: settings.ollamaHost,
+        history: previousHistory,
+      };
+
+      if (systemPrompt) {
+        requestPayload.system_prompt = systemPrompt;
+      }
+
+      if (personaPrompt) {
+        requestPayload.persona_prompt = personaPrompt;
+      }
+
+      if (terminalContext) {
+        requestPayload.terminal_context = terminalContext;
+      }
+
       try {
-        const context = await invoke<TerminalContextPayload>("get_terminal_context", {
-          session_id: sessionId,
-          max_lines: 250,
+        await invoke("ask_ollama", {
+          request: requestPayload,
         });
-        const trimmedContext = context.last_lines?.trim();
-        if (trimmedContext) {
-          terminalContext = trimmedContext;
+        setOllamaOnline(true);
+        // Give any queued `ollama-chunk { done: true }` telemetry event a brief window
+        // to arrive before running a fallback finalizer so we don't drop telemetry.
+        if (responseIdRef.current === assistantMessage.id) {
+          if (settleTimerRef.current !== null) {
+            window.clearTimeout(settleTimerRef.current);
+          }
+          settleTimerRef.current = window.setTimeout(() => {
+            settleTimerRef.current = null;
+            if (responseIdRef.current === assistantMessage.id) {
+              flushStreamBuffer();
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMessage.id
+                    ? {
+                        ...m,
+                        pending: false,
+                        toolCalls: m.toolCalls?.map((t) =>
+                          t.status === "running"
+                            ? { ...t, status: "error", details: "Completed without result" }
+                            : t,
+                        ),
+                      }
+                    : m,
+                ),
+              );
+              responseIdRef.current = null;
+              responseBufferRef.current = "";
+              setPendingConfirm(null);
+              setIsStreaming(false);
+            }
+          }, 120);
         }
       } catch (error) {
-        console.warn("Unable to fetch terminal context", error);
+        console.error(error);
+        if (streamFlushTimerRef.current !== null) {
+          window.clearTimeout(streamFlushTimerRef.current);
+          streamFlushTimerRef.current = null;
+        }
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
+        const buffered = responseBufferRef.current;
+        const errMsg =
+          typeof error === "string"
+            ? error
+            : (error as { message?: string }).message ?? "Unable to reach Ollama";
+        setIsStreaming(false);
+        setPendingConfirm(null);
+        if (isConnectionFailure(errMsg)) {
+          setOllamaOnline(false);
+        }
+        responseIdRef.current = null;
+        responseBufferRef.current = "";
+        setChatError(errMsg);
+        setMessages((prev) =>
+          prev.map((message) =>
+            message.id === assistantMessage.id
+              ? {
+                  ...message,
+                  content: buffered || message.content || errMsg,
+                  pending: false,
+                  toolCalls: message.toolCalls?.map((t) =>
+                    t.status === "running"
+                      ? { ...t, status: "error", details: errMsg }
+                      : t,
+                  ),
+                }
+              : message,
+          ),
+        );
       }
-    }
-
-    const personaDescription = PERSONA_DESCRIPTIONS[settings.persona];
-    const personaPrompt = `Persona directive: Adopt the ${settings.persona} persona – ${personaDescription}`;
-    const systemPrompt = settings.systemPrompt?.trim();
-
-    const previousHistory = messages
-      .filter(
-        (m) =>
-          !m.pending &&
-          m.content.trim().length > 0 &&
-          (m.role === "user" || m.role === "assistant")
-      )
-      .slice(-16)
-      .map((m) => ({
-        role: m.role,
-        content: m.content.trim(),
-      }));
-
-    const requestPayload: Record<string, unknown> = {
-      prompt: trimmed,
-      model: activeModel,
-      host: settings.ollamaHost,
-      history: previousHistory,
-    };
-
-    if (systemPrompt) {
-      requestPayload.system_prompt = systemPrompt;
-    }
-
-    if (personaPrompt) {
-      requestPayload.persona_prompt = personaPrompt;
-    }
-
-    if (terminalContext) {
-      requestPayload.terminal_context = terminalContext;
-    }
-
-    try {
-      await invoke("ask_ollama", {
-        request: requestPayload,
-      });
-      setOllamaOnline(true);
-    } catch (error) {
-      console.error(error);
-      setIsStreaming(false);
-      setOllamaOnline(false);
-      responseIdRef.current = null;
-      setChatError(
-        typeof error === "string"
-          ? error
-          : (error as { message?: string }).message ?? "Unable to reach Ollama",
-      );
-      setMessages((prev) =>
-        prev.map((message) =>
-          message.id === assistantMessage.id
-            ? {
-              ...message,
-              content: "Failed to reach Ollama.",
-              pending: false,
-            }
-            : message,
-        ),
-      );
-    }
-  }, [
-    checkingOllama,
-    input,
-    isStreaming,
-    model,
-    ollamaOnline,
-    refreshHealth,
-    refreshModels,
-    sessionId,
-    settings,
-  ]);
+    },
+    [
+      checkingOllama,
+      flushStreamBuffer,
+      input,
+      isStreaming,
+      ollamaOnline,
+      refreshHealth,
+      refreshModels,
+      sessionId,
+      settings,
+    ],
+  );
 
   const handleStop = useCallback(async () => {
-    try {
-      await invoke("abort_chat");
-    } catch (err) {
-      console.warn("Failed to abort chat:", err);
+    if (streamFlushTimerRef.current !== null) {
+      window.clearTimeout(streamFlushTimerRef.current);
+      streamFlushTimerRef.current = null;
     }
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    // Capture and clear active refs BEFORE awaiting abort_chat so any in-flight
+    // backend chunks cannot race with our local cancellation cleanup.
+    const activeId = responseIdRef.current;
+    const buffered = responseBufferRef.current;
+    responseIdRef.current = null;
+    responseBufferRef.current = "";
+    setPendingConfirm(null);
     setIsStreaming(false);
-    if (responseIdRef.current) {
-      const activeId = responseIdRef.current;
+
+    if (activeId) {
       setMessages((prev) =>
         prev.map((msg) =>
           msg.id === activeId
             ? {
                 ...msg,
                 pending: false,
-                content: msg.content || "Generation stopped.",
+                content: buffered || msg.content || "Generation stopped.",
                 toolCalls: msg.toolCalls?.map((t) =>
                   t.status === "running"
                     ? { ...t, status: "error", details: "Cancelled by user" }
-                    : t
+                    : t,
                 ),
               }
-            : msg
-        )
+            : msg,
+        ),
       );
     }
-    responseIdRef.current = null;
-    responseBufferRef.current = "";
+
+    try {
+      await invoke("abort_chat");
+    } catch (err) {
+      console.warn("Failed to abort chat:", err);
+    }
   }, []);
 
-  useEffect(() => {
-    const handleAskAssistant = (event: Event) => {
-      const custom = event as CustomEvent<{ prompt: string; autoSend?: boolean }>;
-      const promptText = custom.detail?.prompt?.trim();
-      if (!promptText) return;
-
-      // Always populate the input field so user sees the prompt immediately
+  const dispatchAssistantRequest = useCallback(
+    (promptText: string, autoSend = true) => {
       setInput(promptText);
 
       const currentModel = modelRef.current;
-      if (custom.detail?.autoSend !== false && (!currentModel || ollamaOnline === false)) {
-        // No AI selected (or Ollama unreachable): ask the user to pick a model,
-        // then send the queued prompt as soon as they do.
+      if (autoSend && (!currentModel || ollamaOnline === false)) {
         pendingPromptRef.current = promptText;
         setModelModalNotice(
-          "Select a local model to analyze your terminal output. Your request will be sent as soon as you pick one.",
+          ollamaOnline === false
+            ? "Start Ollama and click Refresh, then choose a model to analyze your terminal output."
+            : "Select a local model to analyze your terminal output. Your request will be sent as soon as you pick one.",
         );
         setModelModalOpen(true);
         if (!checkingOllama) {
@@ -832,38 +1113,60 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
         return;
       }
 
-      // Auto-focus the chat input textarea
-      setTimeout(() => {
-        const textarea = document.querySelector<HTMLTextAreaElement>(".chat-input textarea");
-        textarea?.focus();
+      window.setTimeout(() => {
+        textareaRef.current?.focus();
       }, 50);
 
-      if (custom.detail?.autoSend !== false) {
+      if (autoSend) {
         void sendPrompt(promptText, currentModel);
       }
+    },
+    [checkingOllama, ollamaOnline, refreshHealth, sendPrompt],
+  );
+
+  useEffect(() => {
+    const handleAskAssistant = (event: Event) => {
+      const custom = event as CustomEvent<{ prompt: string; autoSend?: boolean }>;
+      const promptText = custom.detail?.prompt?.trim();
+      if (!promptText) return;
+      dispatchAssistantRequest(promptText, custom.detail?.autoSend !== false);
     };
     window.addEventListener("termalime:ask-assistant", handleAskAssistant);
     return () => {
       window.removeEventListener("termalime:ask-assistant", handleAskAssistant);
     };
-  }, [checkingOllama, ollamaOnline, refreshHealth, sendPrompt]);
+  }, [dispatchAssistantRequest]);
+
+  // Drain any Explain prompt that arrived while the chat panel was hidden,
+  // waiting until initial Ollama health/model discovery settles so we don't flash
+  // a spurious "No AI model selected" modal during cold mount.
+  useEffect(() => {
+    if (!queuedPrompt?.prompt?.trim()) return;
+    if (ollamaOnline === null || loadingModels || checkingOllama) return;
+    const { prompt, autoSend } = queuedPrompt;
+    onQueuedPromptConsumed?.();
+    dispatchAssistantRequest(prompt.trim(), autoSend !== false);
+  }, [queuedPrompt, ollamaOnline, loadingModels, checkingOllama, onQueuedPromptConsumed, dispatchAssistantRequest]);
 
   const handleSelectModel = useCallback(
     (selected: string) => {
       setModel(selected);
+      setModelModalNotice(null);
+      if (ollamaOnline === false) {
+        // Keep pendingPromptRef intact in the input box if Ollama is still offline.
+        return;
+      }
       const pending = pendingPromptRef.current;
       pendingPromptRef.current = null;
-      setModelModalNotice(null);
       if (pending) {
         void sendPrompt(pending, selected);
       }
     },
-    [sendPrompt],
+    [ollamaOnline, sendPrompt],
   );
 
   const handleCloseModelModal = useCallback(() => {
     setModelModalOpen(false);
-    // Dismissed without choosing: drop the queued request (it stays in the input box).
     pendingPromptRef.current = null;
     setModelModalNotice(null);
   }, []);
@@ -917,7 +1220,9 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
                 disabled={checkingOllama}
               >
                 {checkingOllama ? (
-                  <span className="icon-spin">Checking…</span>
+                  <span className="chat-alert__action">
+                    <Loader2 size={14} className="icon-spin" /> Checking…
+                  </span>
                 ) : (
                   <span className="chat-alert__action">
                     <RefreshCcw size={14} /> Retry
@@ -927,7 +1232,7 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
             </div>
           </div>
         )}
-        <div className="chat-scroll">
+        <div className="chat-scroll" ref={chatScrollRef}>
           {messages.length === 0 && (
             <div className="placeholder">
               <Bot size={28} className="placeholder__icon" />
@@ -941,15 +1246,65 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
             <MessageItem
               key={message.id}
               message={message}
+              preflightEnabled={settings.preflightCheck}
               onCopy={handleCopyMessage}
               onDelete={handleDeleteMessage}
             />
           ))}
+
+          {pendingConfirm && (
+            <div className="mcp-confirm-card" role="alertdialog" aria-labelledby="mcp-confirm-title">
+              <div className="mcp-confirm-card__header">
+                <ShieldAlert size={16} className={clsx(pendingConfirm.risk_score >= 10 && "mcp-confirm-card__icon--risk")} />
+                <div>
+                  <p id="mcp-confirm-title" className="mcp-confirm-card__title">
+                    Approve shell command execution?
+                  </p>
+                  <span className="mcp-confirm-card__sub">
+                    {pendingConfirm.server_name}:{pendingConfirm.tool_name}
+                    {pendingConfirm.risk_score >= 10 ? " • Preflight flagged elevated risk" : ""}
+                  </span>
+                </div>
+              </div>
+              <pre className="mcp-confirm-card__cmd">{pendingConfirm.command}</pre>
+              {pendingConfirm.risk_reasons.length > 0 && (
+                <ul className="mcp-confirm-card__reasons">
+                  {pendingConfirm.risk_reasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+              )}
+              <div className="mcp-confirm-card__actions">
+                <button
+                  type="button"
+                  className="settings-btn settings-btn--ghost"
+                  onClick={() => void handleToolConfirmation(false)}
+                >
+                  <X size={13} />
+                  <span>Decline</span>
+                </button>
+                <button
+                  type="button"
+                  className={clsx(
+                    "settings-btn",
+                    pendingConfirm.risk_score >= 10 ? "settings-btn--danger" : "settings-btn--primary",
+                  )}
+                  onClick={() => void handleToolConfirmation(true)}
+                >
+                  <Play size={13} />
+                  <span>Approve &amp; Run</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div ref={bottomRef} />
         </div>
 
         <form className="chat-input" onSubmit={handleSubmit}>
           <textarea
+            ref={textareaRef}
+            aria-label="Prompt Copilot"
             value={input}
             onChange={(event) => setInput(event.currentTarget.value)}
             placeholder="Ask Copilot..."
@@ -964,6 +1319,7 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
                 className="chat-model-btn"
                 onClick={() => setModelModalOpen(true)}
                 title={`Active Model: ${model || "None"} (${statusText}). Click to select or refresh models.`}
+                aria-label={`Select AI model (current: ${model || "None"})`}
               >
                 <div className="chat-model-btn__icon-wrapper">
                   <Bot size={14} className="chat-model-btn__icon" />
@@ -974,28 +1330,25 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
               </button>
             </div>
             <div className="chat-input__right-actions">
-              <button
-                type="button"
-                className="chat-icon-action"
-                title="Attach image or document (Multimodal feature)"
-                disabled
-              >
-                <Paperclip size={14} />
-              </button>
-              <button
-                type="button"
-                className="chat-icon-action"
-                title="Voice input"
-                disabled
-              >
-                <Mic size={14} />
-              </button>
+              {messages.length > 0 && !isStreaming && (
+                <button
+                  type="button"
+                  className="chat-icon-action"
+                  onClick={handleClearChat}
+                  onBlur={() => setConfirmClearChat(false)}
+                  title={confirmClearChat ? "Click again to clear conversation" : "Clear chat history"}
+                  aria-label={confirmClearChat ? "Confirm clear chat history" : "Clear chat history"}
+                >
+                  {confirmClearChat ? <Check size={14} /> : <Eraser size={14} />}
+                </button>
+              )}
               {isStreaming && (
                 <button
                   type="button"
                   className="chat-stop-button"
-                  onClick={handleStop}
+                  onClick={() => void handleStop()}
                   title="Stop generation"
+                  aria-label="Stop generation"
                 >
                   <Square size={12} fill="currentColor" />
                   <span>Stop</span>
@@ -1005,6 +1358,7 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
                 type="submit"
                 disabled={sendDisabled}
                 title={isStreaming ? "Thinking..." : "Send prompt"}
+                aria-label={isStreaming ? "Generating response" : "Send prompt"}
               >
                 {isStreaming ? (
                   <span className="chat-button__content">
@@ -1019,7 +1373,7 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
             </div>
           </div>
         </form>
-        {chatError && <p className="chat-error">{chatError}</p>}
+        {chatError && <p className="chat-error" role="alert">{chatError}</p>}
       </div>
 
       <ModelSelectorModal
@@ -1028,8 +1382,8 @@ const Chatbot = ({ sessionId }: ChatbotProps) => {
         models={modelOptions}
         selectedModel={model}
         onSelectModel={handleSelectModel}
-        onRefresh={refreshModels}
-        loading={loadingModels}
+        onRefresh={refreshHealth}
+        loading={loadingModels || checkingOllama}
         ollamaOnline={ollamaOnline}
         ollamaHost={settings.ollamaHost}
         notice={modelModalNotice}

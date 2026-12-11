@@ -78,6 +78,9 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
   const [searchQuery, setSearchQuery] = useState("");
   const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const refreshTimersRef = useRef<number[]>([]);
+  const preflightRunIdRef = useRef(0);
+  const preflightTimeoutRef = useRef<number | null>(null);
 
   useEffect(() => {
     copyOnSelectRef.current = settings.copyOnSelect;
@@ -159,12 +162,31 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
   }, []);
 
   const triggerContextRefresh = useCallback(() => {
-    window.setTimeout(() => {
-      window.dispatchEvent(new CustomEvent("termalime:refresh-context"));
-    }, 100);
-    window.setTimeout(() => {
-      window.dispatchEvent(new CustomEvent("termalime:refresh-context"));
-    }, 400);
+    for (const t of refreshTimersRef.current) {
+      window.clearTimeout(t);
+    }
+    refreshTimersRef.current = [
+      window.setTimeout(() => {
+        window.dispatchEvent(new CustomEvent("termalime:refresh-context"));
+      }, 120),
+      window.setTimeout(() => {
+        window.dispatchEvent(new CustomEvent("termalime:refresh-context"));
+      }, 450),
+    ];
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const t of refreshTimersRef.current) {
+        window.clearTimeout(t);
+      }
+      refreshTimersRef.current = [];
+      if (preflightTimeoutRef.current !== null) {
+        window.clearTimeout(preflightTimeoutRef.current);
+        preflightTimeoutRef.current = null;
+      }
+      preflightRunIdRef.current++;
+    };
   }, []);
 
   const updateCommandBuffer = useCallback((chunk: string) => {
@@ -198,15 +220,20 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
         console.debug("[preflight] analyzing command", { command, model });
       }
 
+      const runId = ++preflightRunIdRef.current;
+      if (preflightTimeoutRef.current !== null) {
+        window.clearTimeout(preflightTimeoutRef.current);
+        preflightTimeoutRef.current = null;
+      }
+
       pendingPreflightActionRef.current = onAllow ?? (() => sendToPty("\r"));
 
       setPreflightState({ status: "analyzing", command });
-      let finished = false;
-      const analysisTimeout = window.setTimeout(() => {
-        if (finished) {
+      preflightTimeoutRef.current = window.setTimeout(() => {
+        if (preflightRunIdRef.current !== runId) {
           return;
         }
-        finished = true;
+        preflightTimeoutRef.current = null;
         if (IS_DEV) {
           console.warn("[preflight] analysis timed out", command);
         }
@@ -221,11 +248,13 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
         request: { command, model: model || undefined },
       })
         .then((response) => {
-          if (finished) {
+          if (preflightRunIdRef.current !== runId) {
             return;
           }
-          finished = true;
-          window.clearTimeout(analysisTimeout);
+          if (preflightTimeoutRef.current !== null) {
+            window.clearTimeout(preflightTimeoutRef.current);
+            preflightTimeoutRef.current = null;
+          }
           if (IS_DEV) {
             console.debug("[preflight] analyze_command response", response);
           }
@@ -256,11 +285,13 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
           });
         })
         .catch((error) => {
-          if (finished) {
+          if (preflightRunIdRef.current !== runId) {
             return;
           }
-          finished = true;
-          window.clearTimeout(analysisTimeout);
+          if (preflightTimeoutRef.current !== null) {
+            window.clearTimeout(preflightTimeoutRef.current);
+            preflightTimeoutRef.current = null;
+          }
           if (IS_DEV) {
             console.error("[preflight] analyze_command failed", error);
           }
@@ -274,10 +305,15 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
           });
         });
     },
-    [resetPreflight, sendToPty],
+    [resetPreflight, sendToPty, triggerContextRefresh],
   );
 
   const handlePreflightCancel = useCallback(() => {
+    preflightRunIdRef.current++;
+    if (preflightTimeoutRef.current !== null) {
+      window.clearTimeout(preflightTimeoutRef.current);
+      preflightTimeoutRef.current = null;
+    }
     commandBufferRef.current = "";
     sendToPty("\u0003");
     pendingPreflightActionRef.current = null;
@@ -330,7 +366,7 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
 
       startPreflightCheck(trimmed, forwardToPty);
     },
-    [sendToPty, startPreflightCheck, updateCommandBuffer],
+    [sendToPty, startPreflightCheck, triggerContextRefresh, updateCommandBuffer],
   );
 
   const handleExplainTerminal = useCallback(async () => {
@@ -374,13 +410,10 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
         lines = "No recent terminal output available to inspect.";
       }
 
+      const prompt = `Please analyze the following recent terminal output. Explain any errors or failure causes, and provide the exact command to fix or proceed:\n\n\`\`\`\n${lines}\n\`\`\``;
       if (!settings.showChat) {
         updateSettings({ showChat: true });
-        // Give React a frame to mount Chatbot if it was closed
-        await new Promise((resolve) => setTimeout(resolve, 150));
       }
-
-      const prompt = `Please analyze the following recent terminal output. Explain any errors or failure causes, and provide the exact command to fix or proceed:\n\n\`\`\`\n${lines}\n\`\`\``;
       window.dispatchEvent(
         new CustomEvent("termalime:ask-assistant", {
           detail: { prompt, autoSend: true },
@@ -451,6 +484,7 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
       const forwardToPty = () => {
         updateCommandBuffer(normalized + "\r");
         sendToPty(normalized + "\r");
+        triggerContextRefresh();
       };
 
       if (!preflightEnabledRef.current) {
@@ -487,7 +521,7 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
       window.removeEventListener("termalime:insert-command", handleInsertCommand);
       window.removeEventListener("termalime:explain-terminal", handleExplainEvent);
     };
-  }, [sendToPty, startPreflightCheck, updateCommandBuffer]);
+  }, [sendToPty, startPreflightCheck, triggerContextRefresh, updateCommandBuffer]);
 
   useEffect(() => {
     let active = true;
@@ -741,6 +775,7 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
           <input
             ref={searchInputRef}
             type="text"
+            aria-label="Find in terminal"
             className="terminal-search-bar__input"
             placeholder="Find in terminal..."
             value={searchQuery}
@@ -758,17 +793,29 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
           />
           <button
             type="button"
+            aria-pressed={searchCaseSensitive}
+            aria-label="Toggle match case"
             className={clsx(
               "terminal-search-bar__btn",
               searchCaseSensitive && "terminal-search-bar__btn--active"
             )}
-            onClick={() => setSearchCaseSensitive(!searchCaseSensitive)}
+            onClick={() => {
+              const nextCase = !searchCaseSensitive;
+              setSearchCaseSensitive(nextCase);
+              if (searchQuery) {
+                searchAddonRef.current?.findNext(searchQuery, {
+                  caseSensitive: nextCase,
+                  incremental: false,
+                });
+              }
+            }}
             title="Match Case"
           >
             Aa
           </button>
           <button
             type="button"
+            aria-label="Previous match"
             className="terminal-search-bar__btn"
             onClick={findPrevious}
             title="Previous Match (Shift+Enter)"
@@ -777,6 +824,7 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
           </button>
           <button
             type="button"
+            aria-label="Next match"
             className="terminal-search-bar__btn"
             onClick={findNext}
             title="Next Match (Enter)"
@@ -785,6 +833,7 @@ const Terminal = ({ onSessionChange, active = true, initialCwd }: TerminalProps)
           </button>
           <button
             type="button"
+            aria-label="Close search"
             className="terminal-search-bar__btn"
             onClick={closeSearch}
             title="Close (Escape)"

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Copy,
   Cpu,
@@ -42,26 +42,31 @@ const ContextBar = ({ onSettingsClick, sessionId }: ContextBarProps) => {
     shell: null,
   });
 
+  const requestIdRef = useRef(0);
+
   const fetchContext = useCallback(async () => {
+    const reqId = ++requestIdRef.current;
     try {
       const data = await invoke<SystemContext>("get_system_context", {
         session_id: sessionId,
       });
-      setContext(data);
+      if (reqId === requestIdRef.current) {
+        setContext(data);
+      }
     } catch (error) {
       console.warn("Failed to fetch system context:", error);
     }
   }, [sessionId]);
 
-  // Poll for context updates; skip ticks while the window is hidden so a
-  // backgrounded app doesn't keep burning CPU on polling.
+  // Poll for context updates at a gentle cadence; rely on focus and
+  // termalime:refresh-context events for immediate updates after commands/tab switches.
   useEffect(() => {
     fetchContext();
     const interval = setInterval(() => {
       if (!document.hidden) {
         fetchContext();
       }
-    }, 1500); // Update every 1.5 seconds
+    }, 6000);
     const onFocus = () => fetchContext();
     const onRefresh = () => fetchContext();
     window.addEventListener("focus", onFocus);
@@ -78,11 +83,12 @@ const ContextBar = ({ onSettingsClick, sessionId }: ContextBarProps) => {
   return (
     <footer className="context-bar">
       <div className="context-bar__section context-bar__section--buttons">
-        <button className="context-btn" onClick={onSettingsClick} title="Settings" aria-label="Settings">
+        <button type="button" className="context-btn" onClick={onSettingsClick} title="Settings (Ctrl+,)" aria-label="Settings">
           <Settings2 size={14} />
         </button>
         <CommandsButton onRunCommand={(cmd) => window.dispatchEvent(new CustomEvent("termalime:run-command", { detail: cmd }))} />
         <button
+          type="button"
           className="context-btn"
           onClick={() => window.dispatchEvent(new CustomEvent("termalime:explain-terminal", { detail: { sessionId } }))}
           title="Explain: Analyze terminal output & diagnose errors with Copilot (Ctrl+Shift+E)"
@@ -130,18 +136,18 @@ const ContextBar = ({ onSettingsClick, sessionId }: ContextBarProps) => {
         )}
       </div>
 
-      {(context.cpuUsage !== undefined || context.memoryUsage !== undefined) && (
+      {(context.cpuUsage != null || context.memoryUsage != null) && (
         <>
           <div className="context-bar__divider" />
           <div className="context-bar__section context-bar__section--sys">
-            {context.cpuUsage !== undefined && (
+            {context.cpuUsage != null && Number.isFinite(context.cpuUsage) && (
               <div className="context-item" title={`CPU Usage: ${context.cpuUsage.toFixed(1)}%`}>
                 <Cpu size={13} />
                 <span>{context.cpuUsage.toFixed(0)}%</span>
               </div>
             )}
 
-            {context.memoryUsage !== undefined && (
+            {context.memoryUsage != null && Number.isFinite(context.memoryUsage) && (
               <div className="context-item" title={`Memory Usage: ${context.memoryUsage.toFixed(1)}%`}>
                 <MemoryStick size={13} />
                 <span>{context.memoryUsage.toFixed(0)}%</span>
@@ -177,9 +183,17 @@ const ContextBar = ({ onSettingsClick, sessionId }: ContextBarProps) => {
             {context.cwd}
           </span>
           <button
+            type="button"
             className="context-copy-btn"
             title="Copy path"
-            onClick={() => navigator.clipboard.writeText(context.cwd!)}
+            aria-label="Copy working directory path"
+            onClick={() => {
+              if (context.cwd) {
+                navigator.clipboard.writeText(context.cwd).catch((err) =>
+                  console.warn("Failed to copy path:", err),
+                );
+              }
+            }}
           >
             <Copy size={12} />
           </button>

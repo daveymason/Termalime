@@ -3,9 +3,9 @@
 
 <head>
   <meta charset="UTF-8" />
-  <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+  <link rel="icon" type="image/png" href="/logo.png" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Termalime v0.7.0 - Protocol</title>
+  <title>Termalime v0.7.0 — Protocol</title>
   <style>
     :root {
       color-scheme: dark;
@@ -20,11 +20,8 @@
     body {
       margin: 0;
       min-height: 100vh;
-      background:
-        radial-gradient(circle at 25% 20%, rgba(74, 255, 163, 0.12), transparent 45%),
-        radial-gradient(circle at 80% 10%, rgba(7, 83, 46, 0.55), transparent 50%),
-        #021208;
-      color: #f4ffe0;
+      background: #030604;
+      color: #eef1f5;
     }
 
     #root {
@@ -35,8 +32,8 @@
       position: fixed;
       inset: 0;
       background:
-        radial-gradient(circle at top, rgba(96, 255, 170, 0.18), transparent 50%),
-        linear-gradient(145deg, #03190f, #020c07 70%);
+        radial-gradient(circle at top, rgba(149, 214, 45, 0.06), transparent 50%),
+        linear-gradient(145deg, #0b0e11, #050709 70%);
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -56,8 +53,7 @@
       font-size: clamp(1.5rem, 4vw, 2.75rem);
       letter-spacing: 0.12em;
       text-transform: uppercase;
-      color: #e3ff73;
-      text-shadow: 0 0 18px rgba(133, 255, 138, 0.45);
+      color: #eef1f5;
     }
 
     .splash-loader {
@@ -70,37 +66,36 @@
       position: absolute;
       inset: 0;
       border-radius: 50%;
-      border: 3px solid rgba(78, 255, 173, 0.2);
-      border-top-color: #96ff3f;
-      border-right-color: rgba(240, 255, 200, 0.85);
+      border: 3px solid rgba(255, 255, 255, 0.08);
+      border-top-color: #95d62d;
+      border-right-color: rgba(238, 241, 245, 0.35);
       animation: splash-spin 1s linear infinite;
-      filter: drop-shadow(0 0 14px rgba(148, 255, 120, 0.4));
     }
 
     .splash-loader__dot {
       position: absolute;
-      width: 16px;
-      height: 16px;
-      top: -8px;
-      left: calc(50% - 8px);
+      width: 12px;
+      height: 12px;
+      top: -6px;
+      left: calc(50% - 6px);
       border-radius: 50%;
-      background: linear-gradient(135deg, #cffd53, #63ff8f);
-      box-shadow: 0 0 20px rgba(151, 255, 150, 0.65);
-      transform-origin: 50% 58px;
+      background: #95d62d;
+      box-shadow: 0 0 12px rgba(149, 214, 45, 0.45);
+      transform-origin: 50% 56px;
       animation: splash-orbit 1.8s ease-in-out infinite;
     }
 
     .splash-tagline {
       margin: 0;
-      font-size: 0.95rem;
+      font-size: 0.9rem;
       letter-spacing: 0.18em;
       text-transform: uppercase;
-      color: rgba(228, 255, 190, 0.85);
+      color: #98a2b3;
     }
 
     .splash-progress {
       width: min(320px, 60vw);
-      height: 7px;
+      height: 5px;
       border-radius: 999px;
       background: rgba(255, 255, 255, 0.08);
       overflow: hidden;
@@ -110,7 +105,7 @@
     .splash-progress__bar {
       position: absolute;
       inset: 0;
-      background: linear-gradient(90deg, rgba(172, 255, 94, 0.15), rgba(172, 255, 94, 0.95), rgba(172, 255, 94, 0.15));
+      background: linear-gradient(90deg, rgba(149, 214, 45, 0.1), rgba(149, 214, 45, 0.75), rgba(149, 214, 45, 0.1));
       animation: splash-progress 1.35s ease-in-out infinite;
     }
 

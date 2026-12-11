@@ -18,12 +18,12 @@
       <li>Local Provider Gateway with configurable Ollama host endpoint and zero cloud leakage.</li>
       <li>Preflight safety engine that analyzes commands before execution to prevent accidental damage.</li>
       <li>Performance telemetry displaying real-time generation speed (tok/s) and time-to-first-token (TTFT).</li>
-      <li>Targeted context chips allowing 1-click injection of last command output, git diff, or directory tree.</li>
+      <li>One-click Explain Terminal shortcut for instant error diagnosis and fix suggestions.</li>
       <li>Eco-telemetry calculating estimated energy and water savings from local model execution.</li>
     </ul>
   </description>
   
-  <launchable type="desktop-id">termalime.desktop</launchable>
+  <launchable type="desktop-id">Termalime.desktop</launchable>
   
   <screenshots>
     <screenshot type="default">
@@ -32,7 +32,7 @@
     </screenshot>
   </screenshots>
   
-  <url type="homepage">https://termalime.com</url>
+  <url type="homepage">https://github.com/daveymason/Termalime</url>
   <url type="bugtracker">https://github.com/daveymason/Termalime/issues</url>
   <url type="vcs-browser">https://github.com/daveymason/Termalime</url>
   
@@ -41,9 +41,9 @@
   </provides>
   
   <releases>
-    <release version="0.7.0" date="2026-09-30">
+    <release version="0.7.0" date="2026-10-12">
       <description>
-        <p>Codename: Protocol. Introducing Model Context Protocol (MCP) support, configurable Ollama host gateway, performance telemetry (tok/s, TTFT), and targeted workspace context chips.</p>
+        <p>Codename: Protocol. Introducing Model Context Protocol (MCP) support, configurable Ollama host gateway, performance telemetry (tok/s, TTFT), and shell command confirmation guardrails.</p>
       </description>
     </release>
     <release version="0.6.1" date="2026-09-15">
@@ -59,7 +59,7 @@
   </releases>
   
   <content_rating type="oars-1.1" />
-  <developer id="daveymason">
+  <developer id="io.github.daveymason">
     <name>Davey Mason</name>
   </developer>
 </component>
